@@ -126,6 +126,10 @@ pub struct Args {
     #[clap(short, long, value_parser)]
     #[arg(default_value = "f16")]
     value_type: String,
+
+    /// Skip singleton terms (components owned by only 1 doc in a block) from summaries.
+    #[clap(long)]
+    skip_singletons: bool,
 }
 
 fn build_config(args: &Args) -> Configuration {
@@ -170,6 +174,7 @@ fn build_config(args: &Args) -> Configuration {
         .summarization_strategy(SummarizationStrategy::EnergyPreserving {
             summary_energy: args.summary_energy,
         })
+        .skip_singletons(args.skip_singletons)
         .knn(knn_config)
 }
 

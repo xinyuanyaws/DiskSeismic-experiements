@@ -44,10 +44,20 @@ tar = "0.4"
 rustc-hash = "2.1.1"
 toolkit = { git = "https://github.com/rossanoventurini/toolkit.git" }
 mem_dbg = "0.3.0"
+memmap2 = "0.9"
+libc = "0.2"
 
 [[bin]]
 name = "perf_inverted_index"
 path = "src/bin/perf_inverted_index.rs"
+
+[[bin]]
+name = "cdc_cold_bench"
+path = "src/bin/cdc_cold_bench.rs"
+
+[[bin]]
+name = "disk_sim"
+path = "src/bin/disk_sim.rs"
 
 [profile.release]
 lto = true

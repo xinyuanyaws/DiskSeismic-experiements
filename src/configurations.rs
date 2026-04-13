@@ -18,6 +18,8 @@ pub struct Configuration {
     pub(crate) blocking: BlockingStrategy,
     pub(crate) summarization: SummarizationStrategy,
     pub(crate) knn: KnnConfiguration,
+    #[serde(default)]
+    pub(crate) skip_singletons: bool,
 }
 
 impl Configuration {
@@ -38,6 +40,11 @@ impl Configuration {
 
     pub fn knn(mut self, knn: KnnConfiguration) -> Self {
         self.knn = knn;
+        self
+    }
+
+    pub fn skip_singletons(mut self, skip: bool) -> Self {
+        self.skip_singletons = skip;
         self
     }
 }

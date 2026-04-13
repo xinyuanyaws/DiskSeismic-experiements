@@ -1,6 +1,7 @@
 use crate::index_traits::{
     ComponentFor, EncoderFor, SeismicBuildDataset, SeismicSearchDataset, ValueFor,
 };
+pub use crate::posting_list::EeStats;
 use crate::posting_list::{PackedPostingBlock, PostingList};
 use crate::utils::KHeap;
 
@@ -30,10 +31,72 @@ use std::time::Instant;
 
 use std::io::Result as IoResult;
 
+pub const VOCAB_SIZE: usize = 32768;
+
+/// Dense lookup table for fast query-document dot products.
+/// Replaces merge-scan with indexed gather: O(nnz_doc) instead of O(nnz_q + nnz_doc).
+pub struct QueryLookup {
+    pub(crate) table: Vec<f32>,
+}
+
+impl QueryLookup {
+    pub fn new() -> Self {
+        Self {
+            table: vec![0.0f32; VOCAB_SIZE],
+        }
+    }
+
+    #[inline]
+    pub fn build<C: AsPrimitive<usize> + Copy>(&mut self, components: &[C], values: &[f32]) {
+        for (&c, &v) in components.iter().zip(values.iter()) {
+            self.table[c.as_()] = v;
+        }
+    }
+
+    #[inline]
+    pub fn clear<C: AsPrimitive<usize> + Copy>(&mut self, components: &[C]) {
+        for &c in components {
+            self.table[c.as_()] = 0.0;
+        }
+    }
+}
+
 pub use crate::configurations::{
     BlockingStrategy, ClusteringAlgorithm, Configuration, KnnConfiguration, PruningStrategy,
     SummarizationStrategy,
 };
+
+/// Compressed Document Codes: top-T components per doc for fast pre-filtering.
+/// Before reading a doc's full vector from the forward index (expensive on disk),
+/// score its CDC code (in RAM) against the query lookup table. If the approximate
+/// score is below `cdc_ratio * heap_threshold`, skip the doc entirely.
+pub struct CdcCodes {
+    components: Vec<u16>,   // n_docs × t, row-major
+    values: Vec<f32>,       // n_docs × t, row-major (pre-converted from f16)
+    nnz: Vec<u8>,           // actual nnz per doc (may be < t)
+    t: usize,
+}
+
+impl CdcCodes {
+    /// Score a doc's CDC code against a query lookup table. O(t) per doc.
+    #[inline]
+    pub fn score(&self, doc_id: u32, lookup: &[f32]) -> f32 {
+        let base = doc_id as usize * self.t;
+        let n = self.nnz[doc_id as usize] as usize;
+        let mut s = 0.0f32;
+        for i in 0..n {
+            let c = unsafe { *self.components.get_unchecked(base + i) } as usize;
+            let v = unsafe { *self.values.get_unchecked(base + i) };
+            let qv = unsafe { *lookup.get_unchecked(c) };
+            s += v * qv;
+        }
+        s
+    }
+
+    pub fn ram_bytes(&self) -> usize {
+        self.components.len() * 2 + self.values.len() * 4 + self.nnz.len()
+    }
+}
 
 #[derive(Default, PartialEq, Clone, Serialize, Deserialize)]
 pub struct InvertedIndexBase<S>
@@ -86,6 +149,54 @@ where
     S: SparseData,
     EncoderFor<S>: SparseDataEncoder,
 {
+    /// Number of posting lists.
+    pub fn n_posting_lists(&self) -> usize {
+        self.posting_lists.len()
+    }
+
+    /// Return cluster (block) sizes for a given posting list.
+    /// Each element is the number of documents in that block.
+    pub fn cluster_sizes(&self, list_id: usize) -> Vec<usize> {
+        let offsets = self.posting_lists[list_id].block_offsets();
+        offsets.windows(2).map(|w| w[1] - w[0]).collect()
+    }
+
+    /// Total number of documents in a posting list.
+    pub fn posting_list_len(&self, list_id: usize) -> usize {
+        self.posting_lists[list_id].packed_postings().len()
+    }
+
+    /// Compute summary distances for all blocks in a posting list.
+    pub fn posting_list_distances<'q, V: vectorium::ValueType>(
+        &self,
+        pl_idx: usize,
+        query: &SparseVectorView<'q, ComponentFor<S>, V>,
+    ) -> Vec<f32> {
+        self.posting_lists[pl_idx].summaries().distances(query)
+    }
+
+    /// Get forward-index ranges for all docs in a specific block.
+    pub fn block_doc_ranges(
+        &self,
+        pl_idx: usize,
+        block_id: usize,
+    ) -> Vec<std::ops::Range<usize>> {
+        let pl = &self.posting_lists[pl_idx];
+        let offsets = pl.block_offsets();
+        let packed = &pl.packed_postings()[offsets[block_id]..offsets[block_id + 1]];
+        packed.iter().map(|p| p.unpack()).collect()
+    }
+
+    /// Map a forward-index range to a doc_id.
+    pub fn doc_id_from_range(&self, range: std::ops::Range<usize>) -> u64 {
+        self.forward_index.id_from_range(range)
+    }
+
+    /// Borrow the forward index dataset.
+    pub fn forward_index_ref(&self) -> &S {
+        &self.forward_index
+    }
+
     pub fn get_doc_ids_in_postings(&self, list_id: usize) -> Vec<usize> {
         assert!(
             list_id < self.posting_lists.len(),
@@ -215,6 +326,307 @@ where
         if n_knn > 0
             && let Some(knn) = self.knn.as_ref()
         {
+            knn.refine(
+                &mut evaluator,
+                &mut heap,
+                &mut visited,
+                &self.forward_index,
+                n_knn,
+            );
+        }
+
+        heap.into_sorted_vec()
+            .into_iter()
+            .map(|scored| ScoredVectorDotProduct {
+                distance: scored.distance,
+                vector: self.forward_index.id_from_range(scored.range),
+            })
+            .collect()
+    }
+
+    /// Search with intra-block early exit optimization.
+    ///
+    /// After scoring `early_exit_m` docs in a block, if the best score
+    /// is below `early_exit_alpha * heap_threshold`, skip remaining docs.
+    /// Uses the standard evaluator for dot products.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn search_ee<'q>(
+        &'q self,
+        query: SparseVectorView<'q, ComponentFor<S>, f32>,
+        k: usize,
+        query_cut: usize,
+        heap_factor: f32,
+        n_knn: usize,
+        first_sorted: bool,
+        early_exit_m: usize,
+        early_exit_alpha: f32,
+        adaptive_m: bool,
+    ) -> Vec<ScoredVectorDotProduct>
+    where
+        S: SeismicSearchDataset,
+        EncoderFor<S>: VectorEncoder<Distance = DotProduct>,
+        <EncoderFor<S> as VectorEncoder>::QueryVector<'q>:
+            From<SparseVectorView<'q, ComponentFor<S>, f32>>,
+    {
+        let query_components = query.components();
+        let query_values = query.values();
+
+        assert!(
+            query_components.is_sorted(),
+            "Query components must be sorted in ascending order."
+        );
+
+        let query_for_eval: <EncoderFor<S> as VectorEncoder>::QueryVector<'q> = query.into();
+        let mut evaluator = self.forward_index.encoder().query_evaluator(query_for_eval);
+
+        let mut heap = KHeap::new(k);
+        let mut visited = FxHashSet::with_capacity_and_hasher(
+            query_cut.min(query_components.len()) * 5000,
+            Default::default(),
+        );
+
+        let mut iter = query_components
+            .iter()
+            .zip(query_values)
+            .k_largest_by(query_cut, |a, b| a.1.total_cmp(b.1));
+        if first_sorted && let Some((&component_id, _value)) = iter.next() {
+            let component_idx: usize = component_id.as_();
+            self.posting_lists[component_idx].sort_and_search_ee(
+                &mut evaluator,
+                &query,
+                k,
+                heap_factor,
+                &mut heap,
+                &mut visited,
+                &self.forward_index,
+                early_exit_m,
+                early_exit_alpha,
+                adaptive_m,
+            );
+        }
+        for (&component_id, _value) in iter {
+            let component_idx: usize = component_id.as_();
+            self.posting_lists[component_idx].search_ee(
+                &mut evaluator,
+                &query,
+                k,
+                heap_factor,
+                &mut heap,
+                &mut visited,
+                &self.forward_index,
+                early_exit_m,
+                early_exit_alpha,
+                adaptive_m,
+            );
+        }
+        if n_knn > 0
+            && let Some(knn) = self.knn.as_ref()
+        {
+            knn.refine(
+                &mut evaluator,
+                &mut heap,
+                &mut visited,
+                &self.forward_index,
+                n_knn,
+            );
+        }
+
+        heap.into_sorted_vec()
+            .into_iter()
+            .map(|scored| ScoredVectorDotProduct {
+                distance: scored.distance,
+                vector: self.forward_index.id_from_range(scored.range),
+            })
+            .collect()
+    }
+
+    /// Instrumented EE search returning both results and I/O statistics.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn search_ee_stats<'q>(
+        &'q self,
+        query: SparseVectorView<'q, ComponentFor<S>, f32>,
+        k: usize,
+        query_cut: usize,
+        heap_factor: f32,
+        n_knn: usize,
+        first_sorted: bool,
+        early_exit_m: usize,
+        early_exit_alpha: f32,
+        adaptive_m: bool,
+    ) -> (Vec<ScoredVectorDotProduct>, EeStats)
+    where
+        S: SeismicSearchDataset,
+        EncoderFor<S>: VectorEncoder<Distance = DotProduct>,
+        <EncoderFor<S> as VectorEncoder>::QueryVector<'q>:
+            From<SparseVectorView<'q, ComponentFor<S>, f32>>,
+    {
+        let query_components = query.components();
+        let query_values = query.values();
+
+        assert!(
+            query_components.is_sorted(),
+            "Query components must be sorted in ascending order."
+        );
+
+        let query_for_eval: <EncoderFor<S> as VectorEncoder>::QueryVector<'q> = query.into();
+        let mut evaluator = self.forward_index.encoder().query_evaluator(query_for_eval);
+
+        let mut heap = KHeap::new(k);
+        let mut visited = FxHashSet::with_capacity_and_hasher(
+            query_cut.min(query_components.len()) * 5000,
+            Default::default(),
+        );
+        let mut stats = EeStats::default();
+
+        let mut iter = query_components
+            .iter()
+            .zip(query_values)
+            .k_largest_by(query_cut, |a, b| a.1.total_cmp(b.1));
+        if first_sorted && let Some((&component_id, _value)) = iter.next() {
+            let component_idx: usize = component_id.as_();
+            self.posting_lists[component_idx].search_ee_stats(
+                &mut evaluator,
+                &query,
+                k,
+                heap_factor,
+                &mut heap,
+                &mut visited,
+                &self.forward_index,
+                early_exit_m,
+                early_exit_alpha,
+                adaptive_m,
+                &mut stats,
+            );
+        }
+        for (&component_id, _value) in iter {
+            let component_idx: usize = component_id.as_();
+            self.posting_lists[component_idx].search_ee_stats(
+                &mut evaluator,
+                &query,
+                k,
+                heap_factor,
+                &mut heap,
+                &mut visited,
+                &self.forward_index,
+                early_exit_m,
+                early_exit_alpha,
+                adaptive_m,
+                &mut stats,
+            );
+        }
+        if n_knn > 0
+            && let Some(knn) = self.knn.as_ref()
+        {
+            knn.refine(
+                &mut evaluator,
+                &mut heap,
+                &mut visited,
+                &self.forward_index,
+                n_knn,
+            );
+        }
+
+        let results = heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|scored| ScoredVectorDotProduct {
+                distance: scored.distance,
+                vector: self.forward_index.id_from_range(scored.range),
+            })
+            .collect();
+        (results, stats)
+    }
+
+    /// Search with early exit and dense lookup table optimizations.
+    ///
+    /// - **Lookup table**: builds a per-query f32[32K] dense array and uses indexed gather
+    ///   instead of merge-scan for dot products (3x speedup on compute-bound portion).
+    /// - **Early exit**: after scoring `early_exit_m` docs in a block, if the best score
+    ///   is below `early_exit_alpha * heap_threshold`, skip remaining docs.
+    ///
+    /// Requires `SparseVectorEncoder` (i.e., PlainSparseDataset, not packed/dotvbyte).
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn search_ee_lookup<'q>(
+        &'q self,
+        query: SparseVectorView<'q, ComponentFor<S>, f32>,
+        k: usize,
+        query_cut: usize,
+        heap_factor: f32,
+        n_knn: usize,
+        first_sorted: bool,
+        early_exit_m: usize,
+        early_exit_alpha: f32,
+        lookup: &mut QueryLookup,
+    ) -> Vec<ScoredVectorDotProduct>
+    where
+        S: SeismicSearchDataset,
+        EncoderFor<S>: SparseVectorEncoder + VectorEncoder<Distance = DotProduct>,
+        <EncoderFor<S> as VectorEncoder>::QueryVector<'q>:
+            From<SparseVectorView<'q, ComponentFor<S>, f32>>,
+    {
+        let query_components = query.components();
+        let query_values = query.values();
+
+        assert!(
+            query_components.is_sorted(),
+            "Query components must be sorted in ascending order."
+        );
+
+        // Build lookup table
+        lookup.build(query_components, query_values);
+
+        let mut heap = KHeap::new(k);
+        let mut visited = FxHashSet::with_capacity_and_hasher(
+            query_cut.min(query_components.len()) * 5000,
+            Default::default(),
+        );
+
+        // Evaluate the posting list only for the top score query terms
+        let mut iter = query_components
+            .iter()
+            .zip(query_values)
+            .k_largest_by(query_cut, |a, b| a.1.total_cmp(b.1));
+        if first_sorted && let Some((&component_id, _value)) = iter.next() {
+            let component_idx: usize = component_id.as_();
+            self.posting_lists[component_idx].sort_and_search_ee_lookup(
+                &query,
+                k,
+                heap_factor,
+                &mut heap,
+                &mut visited,
+                &self.forward_index,
+                early_exit_m,
+                early_exit_alpha,
+                &lookup.table,
+            );
+        }
+        for (&component_id, _value) in iter {
+            let component_idx: usize = component_id.as_();
+            self.posting_lists[component_idx].search_ee_lookup(
+                &query,
+                k,
+                heap_factor,
+                &mut heap,
+                &mut visited,
+                &self.forward_index,
+                early_exit_m,
+                early_exit_alpha,
+                &lookup.table,
+            );
+        }
+
+        // Clear lookup table
+        lookup.clear(query_components);
+
+        // Knn refine using evaluator (if needed)
+        if n_knn > 0
+            && let Some(knn) = self.knn.as_ref()
+        {
+            let query_for_eval: <EncoderFor<S> as VectorEncoder>::QueryVector<'q> = query.into();
+            let mut evaluator = self.forward_index.encoder().query_evaluator(query_for_eval);
             knn.refine(
                 &mut evaluator,
                 &mut heap,
@@ -424,6 +836,801 @@ where
             Some(knn) => knn.dim,
             None => 0,
         }
+    }
+}
+
+// ── Disk-simulation PoC: mmap-backed forward index search ──────────────
+
+/// Flat binary file header for the mmap'd forward index.
+/// Format: [total_nnz: u64][components: total_nnz * 2B][values: total_nnz * 2B]
+/// Ranges from PackedPostingBlock index directly into these flat arrays.
+pub struct MmapForwardIndex {
+    mmap: memmap2::Mmap,
+    total_nnz: u64,
+    fd: std::os::unix::io::RawFd,
+    _file: std::fs::File,
+}
+
+impl MmapForwardIndex {
+    /// Open a flat forward index file for mmap-based search.
+    pub fn open(path: &str) -> IoResult<Self> {
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::File::open(path)?;
+        let fd = file.as_raw_fd();
+        let mmap = unsafe { memmap2::Mmap::map(&file)? };
+        let total_nnz = u64::from_le_bytes(mmap[0..8].try_into().unwrap());
+        Ok(Self {
+            mmap,
+            total_nnz,
+            fd,
+            _file: file,
+        })
+    }
+
+    /// Get the raw u16 components slice for a given range.
+    #[inline]
+    pub fn components_slice(&self, range: &std::ops::Range<usize>) -> &[u16] {
+        let base = 8; // after header
+        let byte_start = base + range.start * 2;
+        let byte_end = base + range.end * 2;
+        let bytes = &self.mmap[byte_start..byte_end];
+        unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u16, range.len()) }
+    }
+
+    /// Get the raw f16 values slice for a given range.
+    #[inline]
+    pub fn values_slice(&self, range: &std::ops::Range<usize>) -> &[half::f16] {
+        let base = 8 + self.total_nnz as usize * 2; // after header + components
+        let byte_start = base + range.start * 2;
+        let byte_end = base + range.end * 2;
+        let bytes = &self.mmap[byte_start..byte_end];
+        unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const half::f16, range.len()) }
+    }
+
+    /// Issue madvise(MADV_WILLNEED) for the pages covering a doc vector's components and values.
+    #[inline]
+    fn prefetch(&self, range: &std::ops::Range<usize>) {
+        let page_size = 4096usize;
+
+        // Components region
+        let comp_base = 8 + range.start * 2;
+        let comp_end = 8 + range.end * 2;
+        let comp_page_start = comp_base & !(page_size - 1);
+        let comp_len = comp_end - comp_page_start;
+        unsafe {
+            libc::madvise(
+                self.mmap.as_ptr().add(comp_page_start) as *mut libc::c_void,
+                comp_len,
+                libc::MADV_WILLNEED,
+            );
+        }
+
+        // Values region
+        let val_base = 8 + self.total_nnz as usize * 2 + range.start * 2;
+        let val_end = 8 + self.total_nnz as usize * 2 + range.end * 2;
+        let val_page_start = val_base & !(page_size - 1);
+        let val_len = val_end - val_page_start;
+        unsafe {
+            libc::madvise(
+                self.mmap.as_ptr().add(val_page_start) as *mut libc::c_void,
+                val_len,
+                libc::MADV_WILLNEED,
+            );
+        }
+    }
+
+    /// Batch prefetch: issue one madvise per region covering all ranges.
+    /// Ranges must be sorted. Merges overlapping/adjacent page-aligned regions.
+    fn prefetch_batch(&self, ranges: &[std::ops::Range<usize>]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let page_size = 4096usize;
+        let page_mask = !(page_size - 1);
+
+        // Components
+        let mut comp_start = (8 + ranges[0].start * 2) & page_mask;
+        let mut comp_end = 8 + ranges[0].end * 2;
+        for r in &ranges[1..] {
+            let s = (8 + r.start * 2) & page_mask;
+            let e = 8 + r.end * 2;
+            if s <= comp_end + page_size {
+                comp_end = comp_end.max(e);
+            } else {
+                unsafe {
+                    libc::madvise(
+                        self.mmap.as_ptr().add(comp_start) as *mut libc::c_void,
+                        comp_end - comp_start,
+                        libc::MADV_WILLNEED,
+                    );
+                }
+                comp_start = s;
+                comp_end = e;
+            }
+        }
+        unsafe {
+            libc::madvise(
+                self.mmap.as_ptr().add(comp_start) as *mut libc::c_void,
+                comp_end - comp_start,
+                libc::MADV_WILLNEED,
+            );
+        }
+
+        // Values
+        let val_off = 8 + self.total_nnz as usize * 2;
+        let mut val_start = (val_off + ranges[0].start * 2) & page_mask;
+        let mut val_end = val_off + ranges[0].end * 2;
+        for r in &ranges[1..] {
+            let s = (val_off + r.start * 2) & page_mask;
+            let e = val_off + r.end * 2;
+            if s <= val_end + page_size {
+                val_end = val_end.max(e);
+            } else {
+                unsafe {
+                    libc::madvise(
+                        self.mmap.as_ptr().add(val_start) as *mut libc::c_void,
+                        val_end - val_start,
+                        libc::MADV_WILLNEED,
+                    );
+                }
+                val_start = s;
+                val_end = e;
+            }
+        }
+        unsafe {
+            libc::madvise(
+                self.mmap.as_ptr().add(val_start) as *mut libc::c_void,
+                val_end - val_start,
+                libc::MADV_WILLNEED,
+            );
+        }
+    }
+
+    /// Evict all pages from page cache (true cold: madvise + posix_fadvise).
+    pub fn evict_all(&self) {
+        unsafe {
+            libc::madvise(
+                self.mmap.as_ptr() as *mut libc::c_void,
+                self.mmap.len(),
+                libc::MADV_DONTNEED,
+            );
+            libc::posix_fadvise(self.fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+    }
+
+    /// Compute dot product between a doc vector (from mmap) and a dense query lookup table.
+    #[inline]
+    fn dot_with_lookup(&self, range: &std::ops::Range<usize>, lookup: &[f32]) -> f32 {
+        let components = self.components_slice(range);
+        let values = self.values_slice(range);
+        let mut score = 0.0f32;
+        for (&c, &v) in components.iter().zip(values.iter()) {
+            let qv = unsafe { *lookup.get_unchecked(c as usize) };
+            if qv != 0.0 {
+                score += half::f16::to_f32(v) * qv;
+            }
+        }
+        score
+    }
+}
+
+type PlainDS = vectorium::PlainSparseDataset<u16, half::f16, DotProduct>;
+
+impl InvertedIndexBase<PlainDS> {
+    pub fn dump_forward_index(&self, path: &str) -> IoResult<()> {
+        use std::io::Write;
+
+        let total_nnz = self.forward_index.nnz();
+        let n_docs = self.forward_index.len();
+        let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+
+        // Header
+        file.write_all(&(total_nnz as u64).to_le_bytes())?;
+
+        // Components: iterate all docs and write their component IDs as u16
+        for doc_id in 0..n_docs {
+            let range = self.forward_index.range_from_id(doc_id as u64);
+            let vec = self.forward_index.get_with_range(range);
+            for &c in vec.components() {
+                file.write_all(&c.to_le_bytes())?;
+            }
+        }
+
+        // Values: iterate all docs and write their values as f16 (2 bytes each)
+        for doc_id in 0..n_docs {
+            let range = self.forward_index.range_from_id(doc_id as u64);
+            let vec = self.forward_index.get_with_range(range);
+            for &v in vec.values() {
+                file.write_all(&v.to_le_bytes())?;
+            }
+        }
+
+        file.flush()?;
+        println!("Dumped forward index: {n_docs} docs, {total_nnz} nnz, {} bytes",
+            8 + total_nnz * 4);
+        Ok(())
+    }
+
+    /// Build CDC codes from the forward index: extract top-T components by value per doc.
+    pub fn build_cdc_codes(&self, t: usize) -> CdcCodes {
+        let fi = &self.forward_index;
+        let n_docs = fi.len();
+        let mut components = vec![0u16; n_docs * t];
+        let mut values = vec![0.0f32; n_docs * t];
+        let mut nnz = vec![0u8; n_docs];
+        for doc_id in 0..n_docs {
+            let doc = fi.get(doc_id as u64);
+            let comps = doc.components();
+            let vals = doc.values();
+            let mut cv: Vec<(u16, f32)> = comps
+                .iter()
+                .zip(vals.iter())
+                .map(|(&c, &v)| (c, half::f16::to_f32(v)))
+                .collect();
+            cv.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            let n = cv.len().min(t);
+            let base = doc_id * t;
+            for i in 0..n {
+                components[base + i] = cv[i].0;
+                values[base + i] = cv[i].1;
+            }
+            nnz[doc_id] = n as u8;
+        }
+        CdcCodes {
+            components,
+            values,
+            nnz,
+            t,
+        }
+    }
+
+    /// Build a range.start → doc_id HashMap for O(1) lookup from posting entries.
+    pub fn build_range_to_id(&self) -> rustc_hash::FxHashMap<usize, u32> {
+        let fi = &self.forward_index;
+        let n_docs = fi.len();
+        let mut map = rustc_hash::FxHashMap::with_capacity_and_hasher(n_docs, Default::default());
+        for i in 0..n_docs {
+            let range = fi.range_from_id(i as u64);
+            map.insert(range.start, i as u32);
+        }
+        map
+    }
+
+    /// Search with EE + lookup table + CDC pre-filtering.
+    ///
+    /// For each block that passes summary pruning, score every unvisited doc's
+    /// CDC code (in RAM) before reading its full vector. Reject docs whose CDC
+    /// score is below `cdc_ratio * heap_threshold`. Only survivors get FI access.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_ee_lookup_cdc(
+        &self,
+        query: SparseVectorView<'_, u16, f32>,
+        k: usize,
+        query_cut: usize,
+        heap_factor: f32,
+        first_sorted: bool,
+        early_exit_m: usize,
+        early_exit_alpha: f32,
+        lookup: &mut QueryLookup,
+        cdc: &CdcCodes,
+        range_to_id: &rustc_hash::FxHashMap<usize, u32>,
+        cdc_ratio: f32,
+    ) -> Vec<ScoredVectorDotProduct> {
+        let query_components = query.components();
+        let query_values = query.values();
+        assert!(
+            query_components.is_sorted(),
+            "Query components must be sorted in ascending order."
+        );
+
+        lookup.build(query_components, query_values);
+
+        let mut heap = KHeap::new(k);
+        let mut visited = FxHashSet::with_capacity_and_hasher(
+            query_cut.min(query_components.len()) * 5000,
+            Default::default(),
+        );
+
+        let mut iter = query_components
+            .iter()
+            .zip(query_values)
+            .k_largest_by(query_cut, |a, b| a.1.total_cmp(b.1));
+
+        if first_sorted {
+            if let Some((&component_id, _)) = iter.next() {
+                self.eval_pl_cdc(
+                    &self.posting_lists[component_id as usize],
+                    &query,
+                    k,
+                    heap_factor,
+                    &mut heap,
+                    &mut visited,
+                    early_exit_m,
+                    early_exit_alpha,
+                    &lookup.table,
+                    cdc,
+                    range_to_id,
+                    cdc_ratio,
+                    true,
+                );
+            }
+        }
+        for (&component_id, _) in iter {
+            self.eval_pl_cdc(
+                &self.posting_lists[component_id as usize],
+                &query,
+                k,
+                heap_factor,
+                &mut heap,
+                &mut visited,
+                early_exit_m,
+                early_exit_alpha,
+                &lookup.table,
+                cdc,
+                range_to_id,
+                cdc_ratio,
+                false,
+            );
+        }
+
+        lookup.clear(query_components);
+
+        heap.into_sorted_vec()
+            .into_iter()
+            .map(|scored| ScoredVectorDotProduct {
+                distance: scored.distance,
+                vector: self.forward_index.id_from_range(scored.range),
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_pl_cdc(
+        &self,
+        pl: &PostingList<u16>,
+        query: &SparseVectorView<u16, f32>,
+        k: usize,
+        heap_factor: f32,
+        heap: &mut KHeap<ScoredRange<DotProduct>>,
+        visited: &mut FxHashSet<usize>,
+        early_exit_m: usize,
+        early_exit_alpha: f32,
+        lookup: &[f32],
+        cdc: &CdcCodes,
+        range_to_id: &rustc_hash::FxHashMap<usize, u32>,
+        cdc_ratio: f32,
+        sort_blocks: bool,
+    ) {
+        let dots = pl.summaries().distances(query);
+
+        let block_order: Vec<(usize, f32)> = if sort_blocks {
+            let mut v: Vec<_> = dots.into_iter().enumerate().collect();
+            v.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            v
+        } else {
+            dots.into_iter().enumerate().collect()
+        };
+
+        for (block_id, dot) in block_order {
+            if heap.len() == k && dot < heap_factor * heap.peek().distance.distance() {
+                continue;
+            }
+
+            let block_offsets = pl.block_offsets();
+            let packed =
+                &pl.packed_postings()[block_offsets[block_id]..block_offsets[block_id + 1]];
+
+            // CDC pre-filter: test all unvisited docs in RAM before any FI access
+            let use_cdc = cdc_ratio > 0.0 && heap.len() == k;
+            let cdc_thresh = if use_cdc {
+                cdc_ratio * heap.peek().distance.distance()
+            } else {
+                0.0
+            };
+
+            // Phase 1: identify survivors via CDC (no FI access)
+            // Phase 2: prefetch survivors
+            // Phase 3: score survivors with EE
+            //
+            // We avoid a separate Vec by doing two passes over packed:
+            // Pass 1 (prefetch): CDC-check + prefetch survivors
+            // Pass 2 (score): CDC-check again + score (the branch predictor will cache the pattern)
+
+            for pack in packed.iter() {
+                let range = pack.unpack();
+                if visited.contains(&range.start) {
+                    continue;
+                }
+                if use_cdc {
+                    let doc_id = unsafe { *range_to_id.get(&range.start).unwrap_unchecked() };
+                    if cdc.score(doc_id, lookup) < cdc_thresh {
+                        continue;
+                    }
+                }
+                self.forward_index.prefetch_with_range(range);
+            }
+
+            let mut max_score = f32::NEG_INFINITY;
+            let mut scored = 0usize;
+
+            for pack in packed.iter() {
+                let range = pack.unpack();
+                if visited.contains(&range.start) {
+                    continue;
+                }
+                if use_cdc {
+                    let doc_id = unsafe { *range_to_id.get(&range.start).unwrap_unchecked() };
+                    if cdc.score(doc_id, lookup) < cdc_thresh {
+                        continue;
+                    }
+                }
+
+                if visited.insert(range.start) {
+                    let vector = self.forward_index.get_with_range(range.clone());
+                    let mut score = 0.0f32;
+                    for (&c, &v) in vector.components().iter().zip(vector.values().iter()) {
+                        let qv = unsafe { *lookup.get_unchecked(c as usize) };
+                        if qv != 0.0 {
+                            score += half::f16::to_f32(v) * qv;
+                        }
+                    }
+                    let distance = DotProduct::from(score);
+                    heap.push(ScoredRange { distance, range });
+                    scored += 1;
+                    if score > max_score {
+                        max_score = score;
+                    }
+
+                    if scored >= early_exit_m
+                        && heap.len() == k
+                        && max_score < early_exit_alpha * heap.peek().distance.distance()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Search using mmap'd forward index with madvise prefetch + EE cancellation.
+    /// This simulates disk-resident search: summaries/posting lists in RAM, vectors on disk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_mmap(
+        &self,
+        query_components: &[u16],
+        query_values: &[f32],
+        k: usize,
+        query_cut: usize,
+        heap_factor: f32,
+        early_exit_m: usize,
+        early_exit_alpha: f32,
+        adaptive_m: bool,
+        first_sorted: bool,
+        mmap_fi: &MmapForwardIndex,
+    ) -> Vec<ScoredVectorDotProduct> {
+        assert!(
+            query_components.is_sorted(),
+            "Query components must be sorted."
+        );
+
+        // Build lookup table
+        let mut lookup = vec![0.0f32; VOCAB_SIZE];
+        for (&c, &v) in query_components.iter().zip(query_values.iter()) {
+            lookup[c as usize] = v;
+        }
+
+        let query_view = SparseVectorView::new(query_components, query_values);
+
+        let mut heap: KHeap<ScoredRange<DotProduct>> = KHeap::new(k);
+        let mut visited = FxHashSet::with_capacity_and_hasher(
+            query_cut.min(query_components.len()) * 5000,
+            Default::default(),
+        );
+
+        // Select top query_cut terms by value
+        let top_terms: Vec<_> = query_components
+            .iter()
+            .zip(query_values.iter())
+            .k_largest_by(query_cut, |a, b| a.1.total_cmp(b.1))
+            .collect();
+
+        let mut term_iter = top_terms.iter();
+
+        // First sorted (if enabled)
+        if first_sorted {
+            if let Some(&(&component_id, _value)) = term_iter.next() {
+                let component_idx = component_id as usize;
+                self.search_pl_mmap(
+                    &self.posting_lists[component_idx],
+                    &query_view,
+                    k,
+                    heap_factor,
+                    &mut heap,
+                    &mut visited,
+                    early_exit_m,
+                    early_exit_alpha,
+                    adaptive_m,
+                    mmap_fi,
+                    &lookup,
+                    true, // sort blocks by summary dot
+                );
+            }
+        }
+
+        for &(&component_id, _value) in term_iter {
+            let component_idx = component_id as usize;
+            self.search_pl_mmap(
+                &self.posting_lists[component_idx],
+                &query_view,
+                k,
+                heap_factor,
+                &mut heap,
+                &mut visited,
+                early_exit_m,
+                early_exit_alpha,
+                adaptive_m,
+                mmap_fi,
+                &lookup,
+                false,
+            );
+        }
+
+        heap.into_sorted_vec()
+            .into_iter()
+            .map(|scored| ScoredVectorDotProduct {
+                distance: scored.distance,
+                vector: self.forward_index.id_from_range(scored.range),
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_pl_mmap(
+        &self,
+        pl: &PostingList<u16>,
+        query: &SparseVectorView<u16, f32>,
+        k: usize,
+        heap_factor: f32,
+        heap: &mut KHeap<ScoredRange<DotProduct>>,
+        visited: &mut FxHashSet<usize>,
+        early_exit_m: usize,
+        early_exit_alpha: f32,
+        adaptive_m: bool,
+        mmap_fi: &MmapForwardIndex,
+        lookup: &[f32],
+        sort_blocks: bool,
+    ) {
+        let dots = pl.summaries().distances(query);
+
+        let block_order: Vec<(usize, f32)> = if sort_blocks {
+            let mut v: Vec<_> = dots.into_iter().enumerate().collect();
+            v.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            v
+        } else {
+            dots.into_iter().enumerate().collect()
+        };
+
+        for (block_id, dot) in block_order {
+            if heap.len() == k && dot < heap_factor * heap.peek().distance.distance() {
+                continue;
+            }
+
+            let block_offsets = pl.block_offsets();
+            let packed_posting_block =
+                &pl.packed_postings()[block_offsets[block_id]..block_offsets[block_id + 1]];
+
+            // Adaptive-M
+            let effective_m = if adaptive_m && heap.len() == k && dot > 0.0 {
+                let threshold = heap.peek().distance.distance();
+                if threshold > 0.0 {
+                    let r = dot / threshold;
+                    if r > 2.0 {
+                        packed_posting_block.len()
+                    } else if r < 1.0 {
+                        3usize.max(early_exit_m.min(3))
+                    } else {
+                        let frac = (r - 1.0).clamp(0.0, 1.0);
+                        let m = 3.0 + frac * (early_exit_m as f32 - 3.0);
+                        (m as usize).max(3)
+                    }
+                } else {
+                    early_exit_m
+                }
+            } else {
+                early_exit_m
+            };
+
+            // Stage 1: batch madvise prefetch first M unvisited docs
+            let mut stage1_end = 0;
+            let mut stage1_count = 0usize;
+            let mut stage1_ranges = Vec::new();
+            for (i, pack) in packed_posting_block.iter().enumerate() {
+                if stage1_count >= effective_m {
+                    break;
+                }
+                let range = pack.unpack();
+                if !visited.contains(&range.start) {
+                    stage1_ranges.push(range);
+                    stage1_count += 1;
+                }
+                stage1_end = i + 1;
+            }
+            stage1_ranges.sort_by_key(|r| r.start);
+            mmap_fi.prefetch_batch(&stage1_ranges);
+
+            // Score stage 1
+            let mut max_score_in_block = f32::NEG_INFINITY;
+            let mut scored_count = 0usize;
+
+            for pack in packed_posting_block[..stage1_end].iter() {
+                let range = pack.unpack();
+                if visited.insert(range.start) {
+                    let score = mmap_fi.dot_with_lookup(&range, lookup);
+                    let distance = DotProduct::from(score);
+                    heap.push(ScoredRange { distance, range });
+                    scored_count += 1;
+                    if score > max_score_in_block {
+                        max_score_in_block = score;
+                    }
+                }
+            }
+
+            // EE check
+            if scored_count >= effective_m
+                && heap.len() == k
+                && max_score_in_block < early_exit_alpha * heap.peek().distance.distance()
+            {
+                continue; // Cancel remaining I/O
+            }
+
+            // Stage 2: batch prefetch + score remaining
+            let mut stage2_ranges = Vec::new();
+            for pack in packed_posting_block[stage1_end..].iter() {
+                let range = pack.unpack();
+                if !visited.contains(&range.start) {
+                    stage2_ranges.push(range);
+                }
+            }
+            stage2_ranges.sort_by_key(|r| r.start);
+            mmap_fi.prefetch_batch(&stage2_ranges);
+
+            for pack in packed_posting_block[stage1_end..].iter() {
+                let range = pack.unpack();
+                if visited.insert(range.start) {
+                    let score = mmap_fi.dot_with_lookup(&range, lookup);
+                    let distance = DotProduct::from(score);
+                    heap.push(ScoredRange { distance, range });
+                }
+            }
+        }
+    }
+
+    /// Search using mmap'd forward index + CDC pre-filtering.
+    /// CDC codes are scored in RAM; only survivors trigger disk I/O via mmap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_mmap_cdc(
+        &self,
+        query_components: &[u16],
+        query_values: &[f32],
+        k: usize,
+        query_cut: usize,
+        heap_factor: f32,
+        early_exit_m: usize,
+        early_exit_alpha: f32,
+        first_sorted: bool,
+        mmap_fi: &MmapForwardIndex,
+        cdc: &CdcCodes,
+        range_to_id: &rustc_hash::FxHashMap<usize, u32>,
+        cdc_ratio: f32,
+    ) -> Vec<ScoredVectorDotProduct> {
+        assert!(query_components.is_sorted());
+
+        let mut lookup = vec![0.0f32; VOCAB_SIZE];
+        for (&c, &v) in query_components.iter().zip(query_values.iter()) {
+            lookup[c as usize] = v;
+        }
+
+        let query_view = SparseVectorView::new(query_components, query_values);
+
+        let mut heap: KHeap<ScoredRange<DotProduct>> = KHeap::new(k);
+        let mut visited = FxHashSet::with_capacity_and_hasher(
+            query_cut.min(query_components.len()) * 5000,
+            Default::default(),
+        );
+
+        let top_terms: Vec<_> = query_components
+            .iter()
+            .zip(query_values.iter())
+            .k_largest_by(query_cut, |a, b| a.1.total_cmp(b.1))
+            .collect();
+
+        for (term_idx, &(&component_id, _)) in top_terms.iter().enumerate() {
+            let pl = &self.posting_lists[component_id as usize];
+            let dots = pl.summaries().distances(&query_view);
+
+            let block_order: Vec<(usize, f32)> = if term_idx == 0 && first_sorted {
+                let mut v: Vec<_> = dots.into_iter().enumerate().collect();
+                v.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                v
+            } else {
+                dots.into_iter().enumerate().collect()
+            };
+
+            for (block_id, dot) in block_order {
+                if heap.len() == k && dot < heap_factor * heap.peek().distance.distance() {
+                    continue;
+                }
+
+                let block_offsets = pl.block_offsets();
+                let packed =
+                    &pl.packed_postings()[block_offsets[block_id]..block_offsets[block_id + 1]];
+
+                // CDC pre-filter: identify survivors in RAM
+                let use_cdc = cdc_ratio > 0.0 && heap.len() == k;
+                let cdc_thresh = if use_cdc {
+                    cdc_ratio * heap.peek().distance.distance()
+                } else {
+                    0.0
+                };
+
+                // Collect survivor ranges, then batch prefetch
+                let mut survivors: Vec<std::ops::Range<usize>> = Vec::new();
+                for pack in packed.iter() {
+                    let range = pack.unpack();
+                    if visited.contains(&range.start) {
+                        continue;
+                    }
+                    if use_cdc {
+                        let doc_id =
+                            unsafe { *range_to_id.get(&range.start).unwrap_unchecked() };
+                        if cdc.score(doc_id, &lookup) < cdc_thresh {
+                            continue;
+                        }
+                    }
+                    survivors.push(range);
+                }
+
+                if survivors.is_empty() {
+                    continue;
+                }
+
+                // Batch prefetch survivors (sorted for sequential I/O)
+                survivors.sort_by_key(|r| r.start);
+                mmap_fi.prefetch_batch(&survivors);
+
+                // Score survivors with EE
+                let mut max_score = f32::NEG_INFINITY;
+                let mut scored = 0usize;
+
+                for range in survivors {
+                    if visited.insert(range.start) {
+                        let score = mmap_fi.dot_with_lookup(&range, &lookup);
+                        let distance = DotProduct::from(score);
+                        heap.push(ScoredRange { distance, range });
+                        scored += 1;
+                        if score > max_score {
+                            max_score = score;
+                        }
+
+                        if scored >= early_exit_m
+                            && heap.len() == k
+                            && max_score
+                                < early_exit_alpha * heap.peek().distance.distance()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        heap.into_sorted_vec()
+            .into_iter()
+            .map(|scored| ScoredVectorDotProduct {
+                distance: scored.distance,
+                vector: self.forward_index.id_from_range(scored.range),
+            })
+            .collect()
     }
 }
 
