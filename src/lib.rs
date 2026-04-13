@@ -11,6 +11,7 @@ pub(crate) mod posting_list;
 pub mod inverted_index;
 pub use inverted_index::InvertedIndexBase;
 pub use inverted_index::QueryLookup;
+pub use inverted_index::{DocIdLookup, RangeResolver};
 
 pub mod index_traits;
 pub use index_traits::{SeismicBuildDataset, SeismicSearchDataset};

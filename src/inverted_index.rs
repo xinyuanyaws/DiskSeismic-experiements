@@ -98,6 +98,116 @@ impl CdcCodes {
     }
 }
 
+/// Trait for resolving a posting entry's `range.start` offset to a `doc_id`.
+/// Two implementations:
+///   - `FxHashMap<usize, u32>`: O(1) amortized, ~294 MB, cache-unfriendly
+///   - `DocIdLookup`: O(1) expected via coarse bucket index, ~104 MB, cache-friendly
+pub trait RangeResolver {
+    fn resolve(&self, range_start: usize) -> u32;
+}
+
+impl RangeResolver for rustc_hash::FxHashMap<usize, u32> {
+    #[inline]
+    fn resolve(&self, range_start: usize) -> u32 {
+        unsafe { *self.get(&range_start).unwrap_unchecked() }
+    }
+}
+
+/// Coarse-bucket direct lookup: O(1) expected, cache-friendly.
+///
+/// Stores a copy of the forward index's offset array (sorted by doc_id) plus
+/// a coarse bucket index. Lookup: index into bucket → get approximate doc_id →
+/// linear scan 1-2 entries in the offsets array.
+///
+/// RAM: offsets (n_docs × 8 bytes) + buckets (n_buckets × 4 bytes).
+/// For 8.8M docs with bucket_shift=7: ~70 MB offsets + ~34 MB buckets ≈ 104 MB.
+pub struct DocIdLookup {
+    offsets: Vec<usize>,   // offsets[doc_id] = range.start for that doc
+    buckets: Vec<u32>,     // buckets[offset >> bucket_shift] = first doc_id at or before that offset
+    bucket_shift: u32,
+}
+
+impl DocIdLookup {
+    /// Build from the forward index's per-doc offsets.
+    /// `bucket_shift` controls granularity: bucket_size = 1 << bucket_shift.
+    /// Recommended: 7 (128 elements per bucket ≈ 1 doc average).
+    pub fn build<S: Dataset>(fi: &S, bucket_shift: u32) -> Self {
+        let n_docs = fi.len();
+        let mut offsets = Vec::with_capacity(n_docs + 1);
+        for i in 0..n_docs {
+            offsets.push(fi.range_from_id(i as u64).start);
+        }
+        // Sentinel: one past the last doc
+        let last_end = if n_docs > 0 {
+            fi.range_from_id((n_docs - 1) as u64).end
+        } else {
+            0
+        };
+        offsets.push(last_end);
+
+        let max_offset = *offsets.last().unwrap();
+        let n_buckets = (max_offset >> bucket_shift) + 2;
+        let mut buckets = vec![0u32; n_buckets];
+
+        // Fill: for each doc, mark its bucket (last writer wins = lowest doc_id)
+        for doc_id in (0..n_docs).rev() {
+            let bucket = offsets[doc_id] >> bucket_shift;
+            buckets[bucket] = doc_id as u32;
+        }
+        // Forward-fill: empty buckets inherit from previous non-empty bucket
+        let mut last = 0u32;
+        for b in buckets.iter_mut() {
+            if *b == 0 && last > 0 {
+                // Check if bucket 0 is genuinely doc 0 or unfilled
+                *b = last;
+            }
+            last = *b;
+        }
+
+        let ram = offsets.len() * 8 + buckets.len() * 4;
+        eprintln!(
+            "DocIdLookup built: {} docs, {} buckets (shift={}), {:.1} MB",
+            n_docs,
+            n_buckets,
+            bucket_shift,
+            ram as f64 / 1e6,
+        );
+
+        DocIdLookup {
+            offsets,
+            buckets,
+            bucket_shift,
+        }
+    }
+
+    /// O(1) expected lookup: coarse bucket → linear scan.
+    #[inline]
+    pub fn get(&self, range_start: usize) -> u32 {
+        let bucket = range_start >> self.bucket_shift;
+        let mut doc = unsafe { *self.buckets.get_unchecked(bucket) } as usize;
+        // Linear scan — usually 1-2 iterations since bucket_size ≈ avg doc length
+        loop {
+            let off = unsafe { *self.offsets.get_unchecked(doc) };
+            if off == range_start {
+                return doc as u32;
+            }
+            doc += 1;
+        }
+    }
+
+    pub fn ram_bytes(&self) -> usize {
+        self.offsets.len() * std::mem::size_of::<usize>()
+            + self.buckets.len() * std::mem::size_of::<u32>()
+    }
+}
+
+impl RangeResolver for DocIdLookup {
+    #[inline]
+    fn resolve(&self, range_start: usize) -> u32 {
+        self.get(range_start)
+    }
+}
+
 #[derive(Default, PartialEq, Clone, Serialize, Deserialize)]
 pub struct InvertedIndexBase<S>
 where
@@ -1096,13 +1206,19 @@ impl InvertedIndexBase<PlainDS> {
         map
     }
 
+    /// Build a coarse-bucket DocIdLookup for fast offset→doc_id resolution.
+    /// `bucket_shift` controls granularity (default 7 = 128 elements/bucket ≈ 1 doc).
+    pub fn build_doc_id_lookup(&self, bucket_shift: u32) -> DocIdLookup {
+        DocIdLookup::build(&self.forward_index, bucket_shift)
+    }
+
     /// Search with EE + lookup table + CDC pre-filtering.
     ///
     /// For each block that passes summary pruning, score every unvisited doc's
     /// CDC code (in RAM) before reading its full vector. Reject docs whose CDC
     /// score is below `cdc_ratio * heap_threshold`. Only survivors get FI access.
     #[allow(clippy::too_many_arguments)]
-    pub fn search_ee_lookup_cdc(
+    pub fn search_ee_lookup_cdc<R: RangeResolver>(
         &self,
         query: SparseVectorView<'_, u16, f32>,
         k: usize,
@@ -1113,7 +1229,7 @@ impl InvertedIndexBase<PlainDS> {
         early_exit_alpha: f32,
         lookup: &mut QueryLookup,
         cdc: &CdcCodes,
-        range_to_id: &rustc_hash::FxHashMap<usize, u32>,
+        range_to_id: &R,
         cdc_ratio: f32,
     ) -> Vec<ScoredVectorDotProduct> {
         let query_components = query.components();
@@ -1185,7 +1301,7 @@ impl InvertedIndexBase<PlainDS> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn eval_pl_cdc(
+    fn eval_pl_cdc<R: RangeResolver>(
         &self,
         pl: &PostingList<u16>,
         query: &SparseVectorView<u16, f32>,
@@ -1197,7 +1313,7 @@ impl InvertedIndexBase<PlainDS> {
         early_exit_alpha: f32,
         lookup: &[f32],
         cdc: &CdcCodes,
-        range_to_id: &rustc_hash::FxHashMap<usize, u32>,
+        range_to_id: &R,
         cdc_ratio: f32,
         sort_blocks: bool,
     ) {
@@ -1242,7 +1358,7 @@ impl InvertedIndexBase<PlainDS> {
                     continue;
                 }
                 if use_cdc {
-                    let doc_id = unsafe { *range_to_id.get(&range.start).unwrap_unchecked() };
+                    let doc_id = range_to_id.resolve(range.start);
                     if cdc.score(doc_id, lookup) < cdc_thresh {
                         continue;
                     }
@@ -1259,7 +1375,7 @@ impl InvertedIndexBase<PlainDS> {
                     continue;
                 }
                 if use_cdc {
-                    let doc_id = unsafe { *range_to_id.get(&range.start).unwrap_unchecked() };
+                    let doc_id = range_to_id.resolve(range.start);
                     if cdc.score(doc_id, lookup) < cdc_thresh {
                         continue;
                     }
@@ -1508,7 +1624,7 @@ impl InvertedIndexBase<PlainDS> {
     /// Search using mmap'd forward index + CDC pre-filtering.
     /// CDC codes are scored in RAM; only survivors trigger disk I/O via mmap.
     #[allow(clippy::too_many_arguments)]
-    pub fn search_mmap_cdc(
+    pub fn search_mmap_cdc<R: RangeResolver>(
         &self,
         query_components: &[u16],
         query_values: &[f32],
@@ -1520,7 +1636,7 @@ impl InvertedIndexBase<PlainDS> {
         first_sorted: bool,
         mmap_fi: &MmapForwardIndex,
         cdc: &CdcCodes,
-        range_to_id: &rustc_hash::FxHashMap<usize, u32>,
+        range_to_id: &R,
         cdc_ratio: f32,
     ) -> Vec<ScoredVectorDotProduct> {
         assert!(query_components.is_sorted());
@@ -1581,8 +1697,7 @@ impl InvertedIndexBase<PlainDS> {
                         continue;
                     }
                     if use_cdc {
-                        let doc_id =
-                            unsafe { *range_to_id.get(&range.start).unwrap_unchecked() };
+                        let doc_id = range_to_id.resolve(range.start);
                         if cdc.score(doc_id, &lookup) < cdc_thresh {
                             continue;
                         }

@@ -14,7 +14,7 @@ use std::time::Instant;
 use vectorium::{Dataset, DotProduct, IndexSerializer, SparseVectorView, read_seismic_format};
 
 use seismic::InvertedIndexBase;
-use seismic::inverted_index::{MmapForwardIndex, QueryLookup};
+use seismic::inverted_index::{DocIdLookup, MmapForwardIndex, QueryLookup};
 
 type PlainDS = vectorium::PlainSparseDataset<u16, f16, DotProduct>;
 type InvertedIndex = InvertedIndexBase<PlainDS>;
@@ -152,7 +152,15 @@ fn main() {
     eprintln!("Building range→doc_id HashMap...");
     let t0 = Instant::now();
     let range_to_id = index.build_range_to_id();
-    eprintln!("HashMap built in {:?}, {} entries", t0.elapsed(), range_to_id.len());
+    eprintln!("HashMap built in {:?}, {} entries, ~{:.0} MB",
+        t0.elapsed(), range_to_id.len(),
+        range_to_id.capacity() as f64 * 20.0 / 1e6);
+
+    // Build DocIdLookup (coarse bucket index)
+    eprintln!("Building DocIdLookup (bucket_shift=7)...");
+    let t0 = Instant::now();
+    let doc_id_lookup = index.build_doc_id_lookup(7);
+    eprintln!("DocIdLookup built in {:?}, {:.0} MB", t0.elapsed(), doc_id_lookup.ram_bytes() as f64 / 1e6);
 
     // ============================================================
     // 1. WARM BASELINE: search_ee_lookup (all in RAM, no CDC)
@@ -274,6 +282,67 @@ fn main() {
     );
 
     // ============================================================
+    // 2b. WARM CDC + DocIdLookup (bucket index instead of HashMap)
+    // ============================================================
+    println!("\n=== WARM CDC+DocIdLookup (T={}, r={}) ===", args.cdc_t, args.cdc_ratio);
+
+    // Warmup
+    for qi in 0..10.min(n_bench) {
+        let qv = queries.get(qi as u64);
+        let qcomps = qv.components();
+        let qvals_f32: Vec<f32> = qv.values().iter().map(|v| f16::to_f32(*v)).collect();
+        let qview = SparseVectorView::new(qcomps, &qvals_f32);
+        let _ = index.search_ee_lookup_cdc(
+            qview,
+            args.k,
+            args.query_cut,
+            args.heap_factor,
+            true,
+            args.ee_m,
+            args.ee_alpha,
+            &mut qlookup,
+            &cdc,
+            &doc_id_lookup,
+            args.cdc_ratio,
+        );
+    }
+
+    let mut warm_bucket_latencies = Vec::with_capacity(n_bench);
+    let mut warm_bucket_results = Vec::with_capacity(n_bench);
+    for qi in 0..n_bench {
+        let qv = queries.get(qi as u64);
+        let qcomps = qv.components();
+        let qvals_f32: Vec<f32> = qv.values().iter().map(|v| f16::to_f32(*v)).collect();
+        let qview = SparseVectorView::new(qcomps, &qvals_f32);
+        let t = Instant::now();
+        let results = index.search_ee_lookup_cdc(
+            qview,
+            args.k,
+            args.query_cut,
+            args.heap_factor,
+            true,
+            args.ee_m,
+            args.ee_alpha,
+            &mut qlookup,
+            &cdc,
+            &doc_id_lookup,
+            args.cdc_ratio,
+        );
+        warm_bucket_latencies.push(t.elapsed().as_micros());
+        let doc_ids: Vec<u64> = results.iter().map(|r| r.vector).collect();
+        warm_bucket_results.push((qi, doc_ids));
+    }
+    warm_bucket_latencies.sort();
+    let warm_bucket_recall = compute_recall(&warm_bucket_results, &gt, args.k);
+    println!(
+        "  avg={} us  p50={} us  p95={} us  recall={:.4}",
+        warm_bucket_latencies.iter().sum::<u128>() / n_bench as u128,
+        percentile(&warm_bucket_latencies, 50),
+        percentile(&warm_bucket_latencies, 95),
+        warm_bucket_recall,
+    );
+
+    // ============================================================
     // 3. COLD BASELINE: search_mmap (mmap FI, evict between queries)
     // ============================================================
     println!("\n=== COLD BASELINE (search_mmap, evict each query) ===");
@@ -363,52 +432,59 @@ fn main() {
     // ============================================================
     let warm_bl_p50 = percentile(&warm_bl_latencies, 50);
     let warm_cdc_p50 = percentile(&warm_cdc_latencies, 50);
+    let warm_bucket_p50 = percentile(&warm_bucket_latencies, 50);
     let cold_bl_p50 = percentile(&cold_bl_latencies, 50);
     let cold_cdc_p50 = percentile(&cold_cdc_latencies, 50);
 
     println!("\n=== SUMMARY ({} queries) ===", n_bench);
     println!(
-        "                     {:>10} {:>10} {:>10} {:>10}",
+        "                        {:>10} {:>10} {:>10} {:>10}",
         "avg(us)", "p50(us)", "p95(us)", "recall"
     );
     println!(
-        "Warm baseline        {:>10} {:>10} {:>10} {:>10.4}",
+        "Warm baseline           {:>10} {:>10} {:>10} {:>10.4}",
         warm_bl_latencies.iter().sum::<u128>() / n_bench as u128,
         warm_bl_p50,
         percentile(&warm_bl_latencies, 95),
         warm_bl_recall,
     );
     println!(
-        "Warm CDC T={:<2} r={}  {:>10} {:>10} {:>10} {:>10.4}",
-        args.cdc_t,
-        args.cdc_ratio,
+        "Warm CDC+HashMap        {:>10} {:>10} {:>10} {:>10.4}",
         warm_cdc_latencies.iter().sum::<u128>() / n_bench as u128,
         warm_cdc_p50,
         percentile(&warm_cdc_latencies, 95),
         warm_cdc_recall,
     );
     println!(
-        "Cold baseline        {:>10} {:>10} {:>10} {:>10.4}",
+        "Warm CDC+BucketLookup   {:>10} {:>10} {:>10} {:>10.4}",
+        warm_bucket_latencies.iter().sum::<u128>() / n_bench as u128,
+        warm_bucket_p50,
+        percentile(&warm_bucket_latencies, 95),
+        warm_bucket_recall,
+    );
+    println!(
+        "Cold baseline           {:>10} {:>10} {:>10} {:>10.4}",
         cold_bl_latencies.iter().sum::<u128>() / n_bench as u128,
         cold_bl_p50,
         percentile(&cold_bl_latencies, 95),
         cold_bl_recall,
     );
     println!(
-        "Cold CDC T={:<2} r={}  {:>10} {:>10} {:>10} {:>10.4}",
-        args.cdc_t,
-        args.cdc_ratio,
+        "Cold CDC+HashMap        {:>10} {:>10} {:>10} {:>10.4}",
         cold_cdc_latencies.iter().sum::<u128>() / n_bench as u128,
         cold_cdc_p50,
         percentile(&cold_cdc_latencies, 95),
         cold_cdc_recall,
     );
 
-    println!("\nWarm: CDC/baseline = {:.2}x", warm_bl_p50 as f64 / warm_cdc_p50.max(1) as f64);
-    println!("Cold: CDC/baseline = {:.2}x", cold_bl_p50 as f64 / cold_cdc_p50.max(1) as f64);
+    println!("\nWarm: CDC+HashMap/baseline   = {:.2}x", warm_bl_p50 as f64 / warm_cdc_p50.max(1) as f64);
+    println!("Warm: CDC+Bucket/baseline    = {:.2}x", warm_bl_p50 as f64 / warm_bucket_p50.max(1) as f64);
+    println!("Warm: Bucket vs HashMap      = {:.2}x", warm_cdc_p50 as f64 / warm_bucket_p50.max(1) as f64);
+    println!("Cold: CDC+HashMap/baseline   = {:.2}x", cold_bl_p50 as f64 / cold_cdc_p50.max(1) as f64);
     println!(
-        "CDC RAM: {:.0} MB, HashMap RAM: ~{:.0} MB",
+        "\nRAM: CDC {:.0} MB, HashMap ~{:.0} MB, BucketLookup {:.0} MB",
         cdc.ram_bytes() as f64 / 1e6,
         range_to_id.capacity() as f64 * 20.0 / 1e6,
+        doc_id_lookup.ram_bytes() as f64 / 1e6,
     );
 }
