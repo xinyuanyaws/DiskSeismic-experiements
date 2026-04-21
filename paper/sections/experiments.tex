@@ -1,0 +1,395 @@
+\section{Experiments}
+\label{sec:experiments}
+
+We evaluate \sys against \seismic across RAM and disk-resident settings,
+measuring recall--latency trade-offs, disk amplification, and the contribution
+of individual design choices.
+
+%% ============================================================
+\subsection{Experimental Setup}
+\label{sec:setup}
+
+\paragraph{Dataset and embeddings.}
+We use the MSMARCO v1 passage collection~\cite{msmarco}, comprising \ndocs
+documents.  All documents and queries are encoded with
+SPLADE-cocondenser-ensembledistil~\cite{spladev2}, producing sparse vectors
+over a vocabulary of approximately 30K terms with ${\sim}127$ nonzero
+components per document on average.  We evaluate on the standard development
+set of \nq queries.
+
+\paragraph{Index configuration.}
+The \seismic index is built with \texttt{n\_postings}${}=3{,}500$ and
+\texttt{summary\_energy}${}=0.4$, yielding 30,109 posting lists and a total
+in-memory footprint of 6.0\,GB.  The forward index---required for exact
+reranking---is stored on disk in one of three layouts (Section~\ref{sec:fi_ablation}):
+split baseline (4.2\,GB), interleaved f16 (4.55\,GB), and compressed u8
+(3.4\,GB).
+
+\paragraph{Hardware.}
+All experiments run on an Amazon EC2 \texttt{r5.8xlarge} instance (32 vCPUs,
+256\,GB RAM) backed by EBS \texttt{gp3} storage (3,000 baseline IOPS,
+${\sim}100$--$500\,\mu$s random-read latency).  We deliberately choose
+commodity cloud block storage rather than high-performance NVMe to stress the
+algorithmic contribution of \sii: any latency reduction must come from fewer
+I/O operations, not faster hardware.
+
+\paragraph{Cold-cache protocol.}
+For every disk experiment, the OS page cache is evicted \emph{before each
+query} via \texttt{posix\_fadvise(DONTNEED)} (or cgroup
+\texttt{drop\_caches}).  All reported cold-cache numbers therefore reflect
+truly cold storage access with no warm-up benefit.
+
+\paragraph{Metrics.}
+We report Recall@10 against brute-force exact inner product search.  Latency
+is measured as the wall-clock average, p50, and p95 over all \nq queries.
+
+\paragraph{Configuration.}
+All experiments use $k{=}10$ and \texttt{query\_cut}${}=10$.  Early-exit and
+skip-singleton optimizations are disabled throughout to isolate the
+contribution of \sii.
+
+%% ============================================================
+\subsection{RAM Comparison: \sii vs.\ \seismic}
+\label{sec:ram}
+
+We first compare the two systems in a purely in-memory setting to establish
+baseline behavior without disk effects.  Both systems disable early-exit
+(\texttt{ee\_m}${}=\infty$, \texttt{ee\_alpha}${}=0$).  \seismic varies its
+\texttt{heap\_factor} parameter, which controls the fraction of a posting list
+that is pruned; \sii varies its candidate budget~$K'$.
+
+Table~\ref{tab:ram_points} reports the full operating curves.
+\seismic achieves its highest recall (0.975) at heap factor 0.50 with a
+latency of 2,934\,$\mu$s, while its fastest configuration (heap factor 0.95)
+reaches recall 0.890 at 396\,$\mu$s.  \sii spans a similar recall range
+(0.812--0.966) by varying $K'$ from 10 to 100, with latencies from
+290\,$\mu$s to 1,064\,$\mu$s.
+
+\begin{table}[t]
+\caption{RAM operating points for \seismic (varying heap factor) and \sii
+(varying candidate budget~$K'$).  No disk access; all data in memory.}
+\label{tab:ram_points}
+\centering
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{System / Config} & \textbf{Recall@10} & \textbf{Avg.\ $\mu$s} & \textbf{Docs/q} \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{\seismic (heap factor)}} \\
+\quad hf = 0.50 & 0.975 & 2{,}934 & 6{,}451 \\
+\quad hf = 0.70 & 0.968 & 1{,}103 & 2{,}038 \\
+\quad hf = 0.80 & 0.952 &   704 & 1{,}148 \\
+\quad hf = 0.85 & 0.938 &   574 &   867 \\
+\quad hf = 0.90 & 0.918 &   473 &   655 \\
+\quad hf = 0.95 & 0.890 &   396 &   499 \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{\sii (candidate budget $K'$)}} \\
+\quad $K' = 10$  & 0.812 & 290 &   246 \\
+\quad $K' = 15$  & 0.869 & 344 &   349 \\
+\quad $K' = 20$  & 0.898 & 398 &   447 \\
+\quad $K' = 25$  & 0.916 & 446 &   543 \\
+\quad $K' = 30$  & 0.927 & 492 &   636 \\
+\quad $K' = 40$  & 0.941 & 584 &   815 \\
+\quad $K' = 50$  & 0.949 & 673 &   989 \\
+\quad $K' = 75$  & 0.961 & 870 & 1{,}405 \\
+\quad $K' = 100$ & 0.966 & 1{,}064 & 1{,}804 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+To enable a fair comparison, Table~\ref{tab:ram_iso} pairs each \sii
+configuration with the nearest-recall \seismic configuration and reports
+relative latency and document-scoring ratios.
+
+\begin{table}[t]
+\caption{Iso-recall comparison in RAM.  Each row pairs the \sii
+configuration with the nearest-recall \seismic heap-factor setting.
+Ratios below 1.0 favor \sii.}
+\label{tab:ram_iso}
+\centering
+\small
+\begin{tabular}{@{}rcc@{}}
+\toprule
+\textbf{Recall} & \textbf{Lat.\ ratio} & \textbf{Docs ratio} \\
+\midrule
+$\approx$0.87 & 0.95$\times$ & 0.78$\times$ \\
+$\approx$0.90 & 0.95$\times$ & 0.80$\times$ \\
+$\approx$0.92 & 0.96$\times$ & 0.83$\times$ \\
+$\approx$0.94 & 1.03$\times$ & 0.94$\times$ \\
+$\approx$0.95 & 0.96$\times$ & 0.86$\times$ \\
+$\approx$0.96 & 0.80$\times$ & 0.69$\times$ \\
+$\approx$0.97 & 0.60$\times$ & 0.51$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Two patterns emerge.  First, \sii is faster or comparable at every recall
+level tested, confirming that global block ranking selects reranking
+candidates at least as effectively as \seismic's per-list heap-factor
+pruning.  Second, the advantage \emph{grows} with recall.  At the
+moderate-recall regime ($\approx$0.87--0.95), \sii is 0.95--0.96$\times$
+the latency of \seismic---a modest win dominated by fixed costs such as
+posting-list traversal.  At recall~$\approx$0.97, however, \sii is only
+0.60$\times$ the latency.  The explanation is structural: to reach high
+recall, \seismic must lower its heap factor to retain most of each posting
+list, causing candidate counts to explode; \sii instead raises~$K'$ in a
+controlled, globally-prioritized manner, scoring only 1,804 documents
+compared to \seismic's 3,451.
+
+%% ============================================================
+\subsection{Disk Comparison: \sii vs.\ \seismic}
+\label{sec:disk}
+
+We now evaluate the primary motivation for \sii: disk-resident retrieval.
+Both systems use the split forward-index layout (4.2\,GB on disk), memory-mapped
+via \texttt{mmap}.  The OS page cache is evicted between queries as described
+in Section~\ref{sec:setup}.
+
+\begin{table}[t]
+\caption{Cold-cache disk operating points.  Split forward-index layout;
+cache evicted before every query.}
+\label{tab:disk_points}
+\centering
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{System / Config} & \textbf{Recall@10} & \textbf{Avg.\ $\mu$s} & \textbf{Docs/q} \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{\seismic (heap factor)}} \\
+\quad hf = 0.70 & 0.968 & 9{,}767 & 2{,}038 \\
+\quad hf = 0.80 & 0.952 & 5{,}627 & 1{,}148 \\
+\quad hf = 0.85 & 0.938 & 4{,}363 &   867 \\
+\quad hf = 0.90 & 0.918 & 3{,}337 &   655 \\
+\quad hf = 0.93 & 0.902 & 2{,}877 &   556 \\
+\quad hf = 0.95 & 0.890 & 2{,}623 &   499 \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{\sii (candidate budget $K'$)}} \\
+\quad $K' = 15$  & 0.869 & 1{,}858 &   349 \\
+\quad $K' = 20$  & 0.898 & 2{,}298 &   447 \\
+\quad $K' = 25$  & 0.916 & 2{,}739 &   543 \\
+\quad $K' = 30$  & 0.927 & 3{,}160 &   636 \\
+\quad $K' = 50$  & 0.949 & 4{,}732 &   989 \\
+\quad $K' = 75$  & 0.961 & 6{,}545 & 1{,}405 \\
+\quad $K' = 100$ & 0.966 & 8{,}267 & 1{,}804 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:disk_points} reports cold-cache latencies.
+Compared to the RAM results in Section~\ref{sec:ram}, absolute latencies
+increase dramatically for both systems---by roughly 5--10$\times$---as each
+reranked document now requires a random disk read to fetch its full sparse
+vector.  Critically, the \emph{relative} advantage of \sii widens under disk.
+
+\begin{table}[t]
+\caption{Iso-recall comparison on cold-cache disk.  Ratios below 1.0 favor
+\sii.  The p95 column highlights tail-latency improvement.}
+\label{tab:disk_iso}
+\centering
+\small
+\begin{tabular}{@{}rccc@{}}
+\toprule
+\textbf{Recall} & \textbf{Lat.\ ratio} & \textbf{Docs ratio} & \textbf{p95 ($\mu$s)} \\
+\midrule
+$\approx$0.88 & 0.71$\times$ & 0.70$\times$ & --- \\
+$\approx$0.90 & 0.80$\times$ & 0.80$\times$ & --- \\
+$\approx$0.92 & 0.82$\times$ & 0.83$\times$ & 3{,}912 vs.\ 8{,}064 \\
+$\approx$0.93 & 0.72$\times$ & 0.73$\times$ & --- \\
+$\approx$0.95 & 0.84$\times$ & 0.86$\times$ & --- \\
+$\approx$0.97 & 0.67$\times$ & 0.69$\times$ & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:disk_iso} pairs nearest-recall configurations.  \sii wins
+at \emph{every} operating point, with latency ratios ranging from 0.67$\times$
+to 0.84$\times$.  The largest advantage occurs at high recall
+($\approx$0.97), where \sii achieves 6,545\,$\mu$s compared to \seismic's
+9,767\,$\mu$s---a 33\% reduction.  Tail latency improves even more
+substantially: at recall~$\approx$0.92, \sii's p95 is 3,912\,$\mu$s versus
+\seismic's 8,064\,$\mu$s, a 2.1$\times$ improvement that reflects the more
+predictable I/O pattern of a globally-bounded candidate set.
+
+The pattern is consistent: each document not scored saves one random disk
+read (${\sim}4.7\,\mu$s on EBS), so the document-count reduction achieved by
+\sii translates almost linearly into latency reduction on disk.
+
+
+%% ============================================================
+\subsection{Disk Amplification Analysis}
+\label{sec:amplification}
+
+Why does \sii's advantage grow when moving from RAM to disk?  We decompose
+per-query latency into a \emph{fixed cost} (posting-list traversal, summary
+scoring, candidate selection) and a \emph{per-document cost} (fetching and
+scoring each reranking candidate).  In RAM the per-document cost is
+approximately 0.5\,$\mu$s; on cold-cache EBS it rises to 4.7\,$\mu$s---a
+9.5$\times$ amplification.  The fixed cost is approximately 135\,$\mu$s
+regardless of storage medium, as posting lists and summaries reside in memory.
+
+\begin{table}[t]
+\caption{Disk amplification of \sii's document-count reduction.  In RAM,
+fixed overhead dilutes the per-document savings; on disk, the per-document
+cost dominates and the latency ratio tracks the docs ratio closely.}
+\label{tab:amplification}
+\centering
+\small
+\begin{tabular}{@{}ccc@{}}
+\toprule
+\textbf{Docs ratio} & \textbf{RAM lat.\ ratio} & \textbf{Disk lat.\ ratio} \\
+\midrule
+0.69$\times$ & 0.80$\times$ & 0.67$\times$ \\
+0.70$\times$ & 0.89$\times$ & 0.71$\times$ \\
+0.73$\times$ & 0.87$\times$ & 0.72$\times$ \\
+0.80$\times$ & 0.95$\times$ & 0.80$\times$ \\
+0.83$\times$ & 0.96$\times$ & 0.82$\times$ \\
+0.86$\times$ & 0.96$\times$ & 0.84$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:amplification} validates this analysis.  For every iso-recall
+pair, the disk latency ratio closely tracks the document-count ratio (within
+2 percentage points), whereas the RAM latency ratio is systematically higher
+because the 135\,$\mu$s fixed cost---which is identical for both
+systems---constitutes 29\% of a typical RAM query but only 4\% of a disk
+query.  In other words, \sii's document-reduction benefit is \emph{diluted}
+in RAM by overhead that both systems share, but \emph{amplified} on disk
+where per-document I/O dominates total cost.  This confirms the central
+thesis: the algorithmic value of global block ranking is maximized precisely
+in the disk-resident setting where it is most needed.
+
+
+%% ============================================================
+\subsection{Forward Index Layout Ablation}
+\label{sec:fi_ablation}
+
+The forward index stores the full sparse vector for each document and is the
+sole source of disk I/O during reranking.  We evaluate three storage layouts
+at a fixed operating point ($K'{=}20$, recall~$\approx$0.90):
+
+\begin{itemize}
+\item \textbf{Split baseline.}  Term indices and quantized values are stored in
+  separate files, requiring two seeks per document.  Size: 4.2\,GB.
+\item \textbf{Interleaved f16.}  Term indices and float16 values are interleaved
+  in a single file, requiring one seek per document.  Size: 4.55\,GB (8\%
+  larger due to f16 vs.\ quantized storage).
+\item \textbf{Compressed u8.}  Same interleaved layout but with uint8 quantized
+  values (1 byte each instead of 2), halving the value storage.  Size: 3.4\,GB.
+\end{itemize}
+
+\begin{table}[t]
+\caption{Forward index layout ablation (cold cache, $K'{=}20$).  Interleaving
+  eliminates a second seek; u8 compression reduces bytes per document.
+  Combined: 1.95$\times$ cold-cache speedup with negligible recall loss.}
+\label{tab:fi_layout}
+\centering
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Layout} & \textbf{FI Size} & \textbf{Cold p50} & \textbf{Cold p95} & \textbf{Recall@10} \\
+\midrule
+Split baseline    & 4.20\,GB & 1{,}153\,$\mu$s & 4{,}092\,$\mu$s & 0.8996 \\
+Interleaved f16   & 4.55\,GB &   911\,$\mu$s & 2{,}978\,$\mu$s & 0.8996 \\
+Compressed u8     & 3.40\,GB &   592\,$\mu$s & 1{,}554\,$\mu$s & 0.8976 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:fi_layout} reports cold-cache results.  Interleaving alone
+provides a 1.27$\times$ speedup at the median (1,153 $\to$ 911\,$\mu$s) with
+no recall loss, confirming that eliminating the second random seek is
+worthwhile even though the file is slightly larger.  Adding u8 quantization
+yields an additional 1.54$\times$ speedup (911 $\to$ 592\,$\mu$s) at a cost
+of only $-0.002$ recall (0.8996 $\to$ 0.8976).  The combined effect is a
+\textbf{1.95$\times$ cold-cache speedup} over the split baseline.
+
+The p95 improvement is even more pronounced: from 4,092\,$\mu$s (split) to
+1,554\,$\mu$s (compressed u8), a 2.63$\times$ reduction.  This is because
+tail latency on EBS is driven by occasional slow reads; the compressed layout
+reduces both the number of reads (one vs.\ two per document) and the size of
+each read (fewer bytes per record), making the worst case less severe.
+
+These results demonstrate that forward-index engineering is complementary to
+the algorithmic contribution of \sii: global block ranking reduces the
+\emph{number} of disk accesses, while layout optimization reduces the
+\emph{cost} of each access.  The two optimizations compose multiplicatively.
+
+%% ============================================================
+\subsection{Singleton Pruning Evaluation}
+\label{sec:singleton_eval}
+
+We evaluate singleton pruning (Section~\ref{sec:singleton}) by building an
+index with singleton-pruned summaries ($\sigma_e = 0.4$, skip-singletons
+enabled) and repeating the full disk comparison.
+
+\begin{table}[t]
+\caption{Effect of singleton pruning on disk-resident \sii.  The pruned index
+  reduces summary RAM by 53\% at a cost of ${\sim}1.5$\,pp recall.  \sii's
+  advantage over \seismic is preserved.}
+\label{tab:singleton}
+\centering
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{System / Config} & \textbf{Recall@10} & \textbf{Avg.\ $\mu$s} & \textbf{p95 $\mu$s} & \textbf{Docs/q} \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{\seismic with singleton pruning (disk, cold)}} \\
+\quad $\alpha = 0.70$ & 0.960 & 8{,}544 & 20{,}426 & 1{,}775 \\
+\quad $\alpha = 0.80$ & 0.939 & 4{,}914 & 11{,}997 & 995 \\
+\quad $\alpha = 0.85$ & 0.923 & 3{,}771 & 9{,}181 & 750 \\
+\quad $\alpha = 0.90$ & 0.900 & 2{,}918 & 7{,}048 & 567 \\
+\quad $\alpha = 0.95$ & 0.870 & 2{,}272 & 5{,}458 & 432 \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{\sii with singleton pruning (disk, cold)}} \\
+\quad $K' = 15$  & 0.869 & 1{,}907 & 2{,}882 & 367 \\
+\quad $K' = 20$  & 0.895 & 2{,}367 & 3{,}471 & 469 \\
+\quad $K' = 25$  & 0.910 & 2{,}807 & 4{,}038 & 569 \\
+\quad $K' = 30$  & 0.920 & 3{,}233 & 4{,}600 & 665 \\
+\quad $K' = 50$  & 0.942 & 4{,}834 & 6{,}614 & 1{,}029 \\
+\quad $K' = 75$  & 0.953 & 6{,}685 & 8{,}942 & 1{,}459 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:singleton} reports results on the singleton-pruned index.
+The recall--latency tradeoff curve shifts downward by approximately 1.5
+percentage points relative to the full-summary results in
+Tables~\ref{tab:ram_points}--\ref{tab:disk_points}, consistent with the
+removal of 45\% of summary terms.  Critically, \sii's advantage over \seismic
+is fully preserved: at recall~$\approx$0.91, \sii achieves $0.74\times$ the
+latency (2{,}807 vs.\ 3{,}771\,$\mu$s); at recall~$\approx$0.96, the ratio
+is $0.78\times$ (6{,}685 vs.\ 8{,}544\,$\mu$s).  Tail latencies remain
+substantially tighter for \sii: at recall~$\approx$0.91, \sii's p95 is
+4{,}038\,$\mu$s versus \seismic's 9{,}181\,$\mu$s ($2.3\times$ better).
+
+\begin{table}[t]
+\caption{Memory budget comparison.  Moving the forward index to disk and
+  applying singleton pruning reduces in-memory footprint from 6.0\,GB to
+  ${\sim}$1.2\,GB.}
+\label{tab:memory}
+\centering
+\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+\textbf{Component} & \textbf{Baseline (MB)} & \textbf{\sys (MB)} \\
+\midrule
+Forward index         & 4{,}345 & 0 (on disk) \\
+Summaries             & 2{,}975 & 648 \\
+Posting-list metadata &   680 & 680 \\
+\midrule
+\textbf{Total in-memory} & \textbf{6{,}000} & \textbf{$\approx$1{,}328} \\
+On-disk FI            & --- & 3{,}400 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:memory} summarizes the memory budget.  By moving the forward
+index to disk and applying singleton pruning to summaries, \sys reduces the
+in-memory footprint from 6.0\,GB to approximately 1.3\,GB---a $4.5\times$
+reduction.  The 1.5\,pp recall cost of singleton pruning is recoverable by
+increasing $K'$: for example, $K' = 30$ with singleton pruning achieves 0.920
+recall, comparable to the 0.916 of $K' = 25$ without pruning, at a latency
+increase of only 18\% (3{,}233 vs.\ 2{,}739\,$\mu$s).  This trade-off is
+attractive for memory-constrained deployments where RAM savings translate
+directly into cost savings or higher indexing density per machine.

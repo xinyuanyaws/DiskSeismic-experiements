@@ -1,0 +1,232 @@
+%%% -*-BibTeX-*-
+%%% Do NOT edit. File created by BibTeX with style
+%%% ACM-Reference-Format-Journals [18-Jan-2012].
+
+\begin{thebibliography}{16}
+
+%%% ====================================================================
+%%% NOTE TO THE USER: you can override these defaults by providing
+%%% customized versions of any of these macros before the \bibliography
+%%% command.  Each of them MUST provide its own final punctuation,
+%%% except for \shownote{}, \showDOI{}, and \showURL{}.  The latter two
+%%% do not use final punctuation, in order to avoid confusing it with
+%%% the Web address.
+%%%
+%%% To suppress output of a particular field, define its macro to expand
+%%% to an empty string, or better, \unskip, like this:
+%%%
+%%% \newcommand{\showDOI}[1]{\unskip}   % LaTeX syntax
+%%%
+%%% \def \showDOI #1{\unskip}           % plain TeX syntax
+%%%
+%%% ====================================================================
+
+\ifx \showCODEN    \undefined \def \showCODEN     #1{\unskip}     \fi
+\ifx \showDOI      \undefined \def \showDOI       #1{#1}\fi
+\ifx \showISBNx    \undefined \def \showISBNx     #1{\unskip}     \fi
+\ifx \showISBNxiii \undefined \def \showISBNxiii  #1{\unskip}     \fi
+\ifx \showISSN     \undefined \def \showISSN      #1{\unskip}     \fi
+\ifx \showLCCN     \undefined \def \showLCCN      #1{\unskip}     \fi
+\ifx \shownote     \undefined \def \shownote      #1{#1}          \fi
+\ifx \showarticletitle \undefined \def \showarticletitle #1{#1}   \fi
+\ifx \showURL      \undefined \def \showURL       {\relax}        \fi
+% The following commands are used for tagged output and should be
+% invisible to TeX
+\providecommand\bibfield[2]{#2}
+\providecommand\bibinfo[2]{#2}
+\providecommand\natexlab[1]{#1}
+\providecommand\showeprint[2][]{arXiv:#2}
+
+\bibitem[\protect\citeauthoryear{Broder, Carmel, Herscovici, Soffer, and
+  Zien}{Broder et~al\mbox{.}}{2003}]%
+        {wand}
+\bibfield{author}{\bibinfo{person}{Andrei~Z. Broder}, \bibinfo{person}{David
+  Carmel}, \bibinfo{person}{Michael Herscovici}, \bibinfo{person}{Aya Soffer},
+  {and} \bibinfo{person}{Jason Zien}.} \bibinfo{year}{2003}\natexlab{}.
+\newblock \showarticletitle{Efficient Query Evaluation Using a Two-Level
+  Retrieval Process}. In \bibinfo{booktitle}{\emph{Proceedings of the Twelfth
+  International Conference on Information and Knowledge Management (CIKM)}}.
+  \bibinfo{pages}{426--434}.
+\newblock
+
+
+\bibitem[\protect\citeauthoryear{Bruch, Nardini, Rulli, and Venturini}{Bruch
+  et~al\mbox{.}}{2024}]%
+        {seismic}
+\bibfield{author}{\bibinfo{person}{Sebastian Bruch},
+  \bibinfo{person}{Franco~Maria Nardini}, \bibinfo{person}{Cosimo Rulli}, {and}
+  \bibinfo{person}{Rossano Venturini}.} \bibinfo{year}{2024}\natexlab{}.
+\newblock \showarticletitle{{SEISMIC}: {A} Scalable and Effective Index for
+  Sparse Embedding-based Retrieval}. In \bibinfo{booktitle}{\emph{Proceedings
+  of the 47th International ACM SIGIR Conference on Research and Development in
+  Information Retrieval}}. \bibinfo{pages}{388--398}.
+\newblock
+
+
+\bibitem[\protect\citeauthoryear{Chen, Zhao, Wang, Li, Liu, Li, Yang, and
+  Wang}{Chen et~al\mbox{.}}{2021}]%
+        {spann}
+\bibfield{author}{\bibinfo{person}{Qi Chen}, \bibinfo{person}{Bing Zhao},
+  \bibinfo{person}{Haidong Wang}, \bibinfo{person}{Mingqin Li},
+  \bibinfo{person}{Chuanjie Liu}, \bibinfo{person}{Zengzhong Li},
+  \bibinfo{person}{Mao Yang}, {and} \bibinfo{person}{Jingdong Wang}.}
+  \bibinfo{year}{2021}\natexlab{}.
+\newblock \showarticletitle{{SPANN}: Highly-efficient Billion-scale Approximate
+  Nearest Neighborhood Search}. In \bibinfo{booktitle}{\emph{Advances in Neural
+  Information Processing Systems 34 (NeurIPS)}}.
+\newblock
+
+
+\bibitem[\protect\citeauthoryear{Ding and Suel}{Ding and Suel}{2011}]%
+        {bmw}
+\bibfield{author}{\bibinfo{person}{Shuai Ding} {and} \bibinfo{person}{Torsten
+  Suel}.} \bibinfo{year}{2011}\natexlab{}.
+\newblock \showarticletitle{Faster Top-k Document Retrieval Using Block-Max
+  Indexes}. In \bibinfo{booktitle}{\emph{Proceedings of the 34th International
+  ACM SIGIR Conference}}. \bibinfo{pages}{993--1002}.
+\newblock
+
+
+\bibitem[\protect\citeauthoryear{Formal, Lassance, Piwowarski, and
+  Clinchant}{Formal et~al\mbox{.}}{2022}]%
+        {spladev2}
+\bibfield{author}{\bibinfo{person}{Thibault Formal}, \bibinfo{person}{Carlos
+  Lassance}, \bibinfo{person}{Benjamin Piwowarski}, {and}
+  \bibinfo{person}{St{\'e}phane Clinchant}.} \bibinfo{year}{2022}\natexlab{}.
+\newblock \showarticletitle{From Distillation to Hard Negative Sampling: Making
+  Sparse Neural {IR} Models More Effective}. In
+  \bibinfo{booktitle}{\emph{Proceedings of the 45th International ACM SIGIR
+  Conference}}. \bibinfo{pages}{2353--2359}.
+\newblock
+
+
+\bibitem[\protect\citeauthoryear{Formal, Piwowarski, and Clinchant}{Formal
+  et~al\mbox{.}}{2021}]%
+        {splade}
+\bibfield{author}{\bibinfo{person}{Thibault Formal}, \bibinfo{person}{Benjamin
+  Piwowarski}, {and} \bibinfo{person}{St{\'e}phane Clinchant}.}
+  \bibinfo{year}{2021}\natexlab{}.
+\newblock \showarticletitle{{SPLADE}: Sparse Lexical and Expansion Model for
+  First Stage Ranking}. In \bibinfo{booktitle}{\emph{Proceedings of the 44th
+  International ACM SIGIR Conference}}. \bibinfo{pages}{2288--2292}.
+\newblock
+
+
+\bibitem[\protect\citeauthoryear{J{\'e}gou, Douze, and Schmid}{J{\'e}gou
+  et~al\mbox{.}}{2011}]%
+        {ivfpq}
+\bibfield{author}{\bibinfo{person}{Herv{\'e} J{\'e}gou},
+  \bibinfo{person}{Matthijs Douze}, {and} \bibinfo{person}{Cordelia Schmid}.}
+  \bibinfo{year}{2011}\natexlab{}.
+\newblock \showarticletitle{Product Quantization for Nearest Neighbor Search}.
+\newblock \bibinfo{journal}{\emph{IEEE Transactions on Pattern Analysis and
+  Machine Intelligence}} \bibinfo{volume}{33}, \bibinfo{number}{1},
+  \bibinfo{pages}{117--128}.
+\newblock
+
+
+\bibitem[\protect\citeauthoryear{Kane and Tompa}{Kane and Tompa}{2019}]%
+        {vbmw}
+\bibfield{author}{\bibinfo{person}{Andrew Kane} {and}
+  \bibinfo{person}{Frank~Wm. Tompa}.} \bibinfo{year}{2019}\natexlab{}.
+\newblock \showarticletitle{Skipping Strategies for Efficient Dynamic Pruning}.
+  In \bibinfo{booktitle}{\emph{Proceedings of the 2019 ACM SIGIR International
+  Conference on Theory of Information Retrieval (ICTIR)}}.
+\newblock
+
+
+\bibitem[\protect\citeauthoryear{Khattab and Zaharia}{Khattab and
+  Zaharia}{2020}]%
+        {colbert}
+\bibfield{author}{\bibinfo{person}{Omar Khattab} {and} \bibinfo{person}{Matei
+  Zaharia}.} \bibinfo{year}{2020}\natexlab{}.
+\newblock \showarticletitle{{ColBERT}: Efficient and Effective Passage Search
+  via Contextualized Late Interaction over {BERT}}. In
+  \bibinfo{booktitle}{\emph{Proceedings of the 43rd International ACM SIGIR
+  Conference}}. \bibinfo{pages}{39--48}.
+\newblock
+
+
+\bibitem[\protect\citeauthoryear{Lin and Ma}{Lin and Ma}{2021}]%
+        {unicoil}
+\bibfield{author}{\bibinfo{person}{Jimmy Lin} {and} \bibinfo{person}{Xueguang
+  Ma}.} \bibinfo{year}{2021}\natexlab{}.
+\newblock \showarticletitle{A Few Brief Notes on {DeepImpact}, {COIL}, and a
+  Conceptual Framework for Information Retrieval Techniques}.
+\newblock \bibinfo{journal}{\emph{arXiv preprint arXiv:2106.14807}}.
+\newblock
+
+
+\bibitem[\protect\citeauthoryear{Mallia, Khattab, Suel, and Tonellotto}{Mallia
+  et~al\mbox{.}}{2021}]%
+        {deepimpact}
+\bibfield{author}{\bibinfo{person}{Antonio Mallia}, \bibinfo{person}{Omar
+  Khattab}, \bibinfo{person}{Torsten Suel}, {and} \bibinfo{person}{Nicola
+  Tonellotto}.} \bibinfo{year}{2021}\natexlab{}.
+\newblock \showarticletitle{Learning Passage Impacts for Inverted Indexes}. In
+  \bibinfo{booktitle}{\emph{Proceedings of the 44th International ACM SIGIR
+  Conference}}. \bibinfo{pages}{1723--1727}.
+\newblock
+
+
+\bibitem[\protect\citeauthoryear{Nguyen et~al\mbox{.}}{Nguyen
+  et~al\mbox{.}}{2016}]%
+        {msmarco}
+\bibfield{author}{\bibinfo{person}{Tri Nguyen} {et~al\mbox{.}}}
+  \bibinfo{year}{2016}\natexlab{}.
+\newblock \showarticletitle{{MS MARCO}: A Human Generated MAchine Reading
+  COmprehension Dataset}. In \bibinfo{booktitle}{\emph{Proceedings of the
+  Workshop on Cognitive Computation (CoCo@NIPS)}}.
+\newblock
+
+
+\bibitem[\protect\citeauthoryear{Santhanam, Khattab, Saad-Falcon, Potts, and
+  Zaharia}{Santhanam et~al\mbox{.}}{2022}]%
+        {plaid}
+\bibfield{author}{\bibinfo{person}{Keshav Santhanam}, \bibinfo{person}{Omar
+  Khattab}, \bibinfo{person}{Jon Saad-Falcon}, \bibinfo{person}{Christopher
+  Potts}, {and} \bibinfo{person}{Matei Zaharia}.}
+  \bibinfo{year}{2022}\natexlab{}.
+\newblock \showarticletitle{{ColBERTv2}: Effective and Efficient Retrieval via
+  Lightweight Late Interaction}. In \bibinfo{booktitle}{\emph{Proceedings of
+  the 2022 Conference of the North American Chapter of the ACL (NAACL)}}.
+  \bibinfo{pages}{3715--3734}.
+\newblock
+
+
+\bibitem[\protect\citeauthoryear{Subramanya, Devvrit, Simhadri, Krishnawamy,
+  and Kadekodi}{Subramanya et~al\mbox{.}}{2019}]%
+        {diskann}
+\bibfield{author}{\bibinfo{person}{Suhas~Jayaram Subramanya},
+  \bibinfo{person}{Fnu Devvrit}, \bibinfo{person}{Harsha~Vardhan Simhadri},
+  \bibinfo{person}{Ravishankar Krishnawamy}, {and} \bibinfo{person}{Rohan
+  Kadekodi}.} \bibinfo{year}{2019}\natexlab{}.
+\newblock \showarticletitle{{DiskANN}: Fast Accurate Billion-point Nearest
+  Neighbor Search on a Single Node}. In \bibinfo{booktitle}{\emph{Advances in
+  Neural Information Processing Systems 32 (NeurIPS)}}.
+\newblock
+
+
+\bibitem[\protect\citeauthoryear{Turtle and Flood}{Turtle and Flood}{1995}]%
+        {maxscore}
+\bibfield{author}{\bibinfo{person}{Howard Turtle} {and} \bibinfo{person}{James
+  Flood}.} \bibinfo{year}{1995}\natexlab{}.
+\newblock \showarticletitle{Query Evaluation: Strategies and Optimizations}.
+\newblock \bibinfo{journal}{\emph{Information Processing \& Management}}
+  \bibinfo{volume}{31}, \bibinfo{number}{6} (\bibinfo{year}{1995}),
+  \bibinfo{pages}{831--850}.
+\newblock
+
+
+\bibitem[\protect\citeauthoryear{Zhang et~al\mbox{.}}{Zhang
+  et~al\mbox{.}}{2023}]%
+        {spfresh}
+\bibfield{author}{\bibinfo{person}{Yuming Zhang} {et~al\mbox{.}}}
+  \bibinfo{year}{2023}\natexlab{}.
+\newblock \showarticletitle{{SPFresh}: Incremental In-Place Update for
+  Billion-Scale Vector Search}. In \bibinfo{booktitle}{\emph{Proceedings of the
+  29th Symposium on Operating Systems Principles (SOSP)}}.
+\newblock
+
+
+\end{thebibliography}

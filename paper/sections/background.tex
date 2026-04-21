@@ -1,0 +1,63 @@
+\section{Background}
+\label{sec:background}
+
+\subsection{SEISMIC}
+\label{sec:bg-seismic}
+
+\seismic~\cite{seismic} is a learned sparse retrieval system that indexes documents encoded as high-dimensional sparse vectors and supports efficient top-$k$ retrieval via a coupled scoring-and-pruning search algorithm.
+
+\paragraph{Sparse representations.}
+Each document $d$ is represented as a sparse vector $\mathbf{d} \in \mathbb{R}^V$, where $V \approx 30{,}000$ is the vocabulary size and the average number of nonzero components (``activations'') per document is approximately~127.
+Queries are encoded analogously as sparse vectors $\mathbf{q} \in \mathbb{R}^V$ with a comparable number of nonzeros.
+Relevance is measured by the inner product $\langle \mathbf{q}, \mathbf{d} \rangle = \sum_{t \in \text{supp}(\mathbf{q}) \cap \text{supp}(\mathbf{d})} q_t \cdot d_t$.
+These representations are typically produced by learned sparse encoders such as SPLADE~\cite{splade,spladev2}.
+
+\paragraph{Index structure.}
+The \seismic index comprises two main components: a set of \emph{posting lists} and a \emph{forward index}.
+Each document is assigned to the posting list of its highest-valued component; that is, document~$d$ appears on the posting list for term $t^* = \arg\max_t d_t$.
+Within each posting list, documents are clustered into fixed-size \emph{blocks} of approximately 11--18 documents by angular similarity of their sparse vectors.
+Every block stores a \emph{quantized summary}: a compact representation that upper-bounds the inner product of any document in the block with any query.
+Concretely, the summary retains the component-wise maximum across the block's documents for a subset of terms selected to preserve a target fraction~$\sigma_e$ of the total energy.
+The forward index stores the full sparse vector for every document as a sequence of (component-id, value) pairs using 16-bit identifiers and half-precision values, consuming 4 bytes per nonzero.
+On the \ndocs documents of MS~MARCO~v1, the forward index occupies approximately 4.5\,GB and accounts for 54--69\% of total index RAM depending on the summary energy parameter~$\sigma_e$.
+
+\paragraph{Search algorithm.}
+Given a query~$\mathbf{q}$ and a budget parameter \texttt{query\_cut}, \seismic selects the top-\texttt{query\_cut} posting lists ranked by the corresponding query component value $q_t$.
+For each selected posting list, the algorithm iterates over blocks in sequence.
+For each block, the summary--query inner product is computed as an upper bound $\hat{s}$ on the score of every document in that block.
+If $\hat{s} < \alpha \cdot \theta$, where $\theta$ is the current $k$-th largest score on a min-heap and $\alpha \in (0,1]$ is the \emph{heap factor}, the entire block is skipped without accessing the forward index.
+Otherwise, every document in the block is scored exactly using its full sparse vector from the forward index, and any score exceeding~$\theta$ is inserted into the heap, immediately raising the pruning threshold.
+This tight \emph{coupled scoring-and-pruning} feedback loop is the key to \seismic's efficiency: as exact scores are computed, the threshold~$\theta$ strengthens rapidly, enabling increasingly aggressive pruning of subsequent blocks.
+
+\paragraph{Heap factor.}
+The parameter $\alpha$ (heap factor) controls the recall--latency tradeoff.
+At $\alpha = 0.9$, the system scores approximately 655 candidate documents per query and achieves a recall@10 of 0.918; at $\alpha = 0.5$, it scores roughly 6{,}451 candidates with recall@10 of 0.975.
+Lower values of $\alpha$ impose a stricter pruning condition, skipping more blocks and reducing latency at the cost of recall.
+
+\subsection{Disk-Resident Retrieval}
+\label{sec:bg-disk}
+
+Disk-resident approximate nearest neighbor (ANN) search has been extensively studied for \emph{dense} vector representations, where mature compression techniques enable effective RAM--disk partitioning.
+
+\paragraph{Dense approaches.}
+DiskANN~\cite{diskann} builds a Vamana graph on SSD and keeps product-quantized (PQ)~\cite{ivfpq} codes in RAM.
+PQ encodes each 128-dimensional dense vector as 32 bytes by partitioning dimensions into sub-vectors and quantizing each to a single byte via a learned codebook.
+During search, PQ codes enable cheap approximate distance computation entirely in RAM; only candidates that pass this in-memory filter incur a disk read for exact re-scoring.
+SPANN~\cite{spann} takes an IVF-based approach, storing cluster contents on disk while keeping centroids and posting-list metadata in RAM.
+Both systems exploit the fact that dense vectors admit compact, high-fidelity lossy codes: PQ achieves Spearman correlations $\rho \geq 0.85$ between approximate and true distances, providing a reliable in-memory filter that eliminates the vast majority of disk accesses.
+
+\paragraph{The sparse compression gap.}
+A natural question is whether the same PQ-based filtering strategy can be applied to learned sparse vectors.
+We investigated this through Vocabulary-Partitioned Sparse Quantization (VPSQ), which partitions the $V$-dimensional vocabulary into 32 sub-spaces and trains a 256-codeword PQ codebook per partition.
+The approach fails decisively: on our \ndocs-document corpus, VPSQ achieves $\rho = 0.34$--$0.40$, far below the $\rho > 0.80$ needed for effective filtering.
+The root cause is structural.
+Each sparse document activates roughly 127 of ${\sim}30{,}000$ terms, yielding ${\sim}4$ nonzeros per sub-vector across 32 partitions.
+Faithfully encoding the combinatorial structure---\emph{which} terms are active and \emph{what} values they take---requires far more than 256 codewords per partition.
+In contrast, dense PQ compresses 4 \emph{continuous} values per sub-vector into 8 bits, a substantially more information-efficient regime.
+Co-occurrence-based partitioning, which groups frequently co-activated terms, performs \emph{worse} than random partitioning ($\rho = 0.34$ vs.\ $0.40$) because it concentrates activations into a few partitions while leaving others nearly empty.
+
+\paragraph{Implications.}
+The failure of PQ on sparse vectors means that disk-resident learned sparse retrieval cannot follow the dense playbook of ``cheap in-memory approximate scores plus selective disk access.''
+Late-interaction models such as ColBERT~\cite{colbert} and PLAID~\cite{plaid} face a related but distinct challenge: their per-token dense representations are individually amenable to PQ, but the multi-vector scoring requires aggregating many compressed distances.
+For inverted-index-based sparse systems, a fundamentally different strategy is needed---one that leverages the existing block-level summary structure rather than attempting to compress the document vectors themselves.
+This observation motivates the design of \sys, which we present in Section~\ref{sec:method}.

@@ -1,0 +1,72 @@
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Learned Sparse Retrieval.}
+Learned sparse models produce high-dimensional bag-of-words representations
+that preserve the efficiency advantages of inverted indexes while approaching
+the effectiveness of dense retrievers.
+SPLADE~\cite{splade} and its successor SPLADEv2~\cite{spladev2} learn sparse
+expansions through masked language model regularization, producing vectors with
+hundreds of non-zero dimensions per document.
+DeepImpact~\cite{deepimpact} learns real-valued term impact scores directly,
+while uniCOIL~\cite{unicoil} computes single-dimensional per-term weights.
+These models share a common property: scoring a query--document pair requires
+access to the full sparse vector of the document, as the set of active
+dimensions varies across documents and cannot be predicted from the inverted
+index alone.
+\seismic~\cite{seismic} exploits this structure by organizing posting lists
+into blocks of geometrically similar documents, attaching quantized block
+summaries that serve as upper bounds on the inner product.
+This design enables sub-millisecond retrieval with high recall when the entire
+index resides in RAM\@.
+\sys builds on \seismic's block-organized index but replaces its per-list
+traversal with a global block ranking strategy that decouples candidate
+selection (in RAM) from exact scoring (on disk), enabling disk-resident
+operation with bounded I/O\@.
+
+\paragraph{Dynamic Pruning.}
+Safe top-$k$ pruning has a long history in term-frequency retrieval.
+WAND~\cite{wand} skips postings whose maximum contribution cannot enter the
+current top-$k$ heap.
+Block-Max WAND (BMW)~\cite{bmw} refines this idea by storing block-level
+upper bounds, enabling coarser skips with tighter bounds.
+MaxScore~\cite{maxscore} partitions posting lists into \emph{essential} and
+\emph{non-essential} sets based on each list's maximum score, processing only
+the essential lists exhaustively.
+Variable BMW~\cite{vbmw} further optimizes block granularity.
+These techniques assume additive scoring over term frequencies (e.g., BM25),
+where a document's score can be incrementally accumulated as posting lists are
+traversed.
+In learned sparse retrieval, this assumption breaks down: the exact
+query--document inner product requires accessing the full sparse vector, since
+the document may contain query terms not indexed by the traversed posting lists.
+\sii shares the principle of exploiting block-level upper bounds for pruning,
+but operates in the learned sparse embedding space where the pruning step
+(using block summaries in RAM) and the scoring step (requiring forward index
+access on disk) are fundamentally separated.
+This separation is what makes disk-resident operation possible---and what
+distinguishes our approach from classical dynamic pruning.
+
+\paragraph{Disk-Resident Vector Search.}
+Several systems target approximate nearest neighbor search on SSD\@.
+DiskANN~\cite{diskann} stores a Vamana graph on disk and keeps product
+quantization (PQ) codes in RAM to guide beam search with approximate distance
+computations.
+SPANN~\cite{spann} clusters vectors and stores per-cluster posting lists on
+disk, fetching only the nearest clusters at query time.
+SPFresh~\cite{spfresh} extends this paradigm with incremental updates.
+For multi-vector representations, ColBERTv2/PLAID~\cite{plaid} compresses
+token-level embeddings via residual quantization.
+A common thread in these systems is the use of compact in-RAM surrogates
+(typically PQ codes) that achieve high rank correlation with exact distances
+($\rho > 0.85$ for dense vectors), making approximate scoring an effective
+filter before disk access.
+For sparse vectors, however, PQ fails fundamentally: the combinatorial
+structure of term activation patterns cannot be captured in fixed-length codes.
+Our experiments confirm this, showing Spearman $\rho = 0.34$--$0.40$ even
+with generous code budgets---far below the threshold needed for effective
+candidate filtering.
+\sys takes a different path: rather than compressing sparse vectors into
+approximate surrogates, we reuse \seismic's block summaries as safe upper
+bounds that require no approximation, and focus optimization on minimizing the
+number and cost of disk reads needed for exact scoring.

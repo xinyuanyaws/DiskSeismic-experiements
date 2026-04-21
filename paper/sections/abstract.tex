@@ -1,0 +1,29 @@
+Learned sparse retrieval models such as SPLADE achieve state-of-the-art
+effectiveness, but high-performance indexes like \seismic require 6--8\,GB of
+RAM per shard, 54--69\% of which is consumed by the forward index used for
+document scoring.  Moving this forward index to disk is attractive for
+cost-sensitive deployments, yet na\"ive offloading incurs a random-I/O
+bottleneck: scoring each candidate requires a 4\,KB page read for roughly
+500\,B of data.  We present \sys, a disk-resident learned sparse retrieval
+system built on three ideas.  First, the \emph{Summary Inverted Index} (\sii)
+replaces \seismic's per-list sequential traversal with \emph{global block
+ranking}: block--query summary scores are collected across all posting lists,
+the top-$K'$ blocks are selected by partial sort, and only documents in those
+blocks are scored, giving precise control over the work budget.  Second, we
+co-design the on-disk forward index layout with interleaved per-document
+storage (one page fault instead of two, $1.27\times$ cold-cache speedup) and
+\texttt{u8} scalar quantization (3.4\,GB vs.\ 4.5\,GB, $1.95\times$ combined
+speedup at $-0.2$\% recall).  Third, \emph{singleton pruning} compresses the
+RAM-resident block summaries by removing terms that appear in only one document
+per block---45\% of all summary terms but only 2.1\% of query-weighted
+energy---cutting summary memory by 53\% with a controlled 1.5\,pp recall
+trade-off.  The key insight is that \sii scores fewer
+documents than \seismic at iso-recall ($0.51$--$0.94\times$), and because each
+saved disk read is worth $9.5\times$ more microseconds than each saved
+in-memory operation (4.7\,$\mu$s vs.\ 0.5\,$\mu$s per document), the
+advantage \emph{amplifies} on disk---from $0.80$--$0.96\times$ RAM latency to
+$0.67$--$0.84\times$ disk latency.  On MS\,MARCO\,v1 (\ndocs documents, \nq
+queries) under cold-cache EBS conditions, \sys with all three techniques
+achieves $0.74$--$0.98\times$ the disk latency of \seismic at iso-recall
+within a total memory budget of ${\sim}1.2$\,GB for in-memory structures plus
+a 3.4\,GB on-disk forward index.

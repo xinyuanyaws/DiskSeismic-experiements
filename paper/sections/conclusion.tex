@@ -1,0 +1,32 @@
+\section{Conclusion}
+
+We presented \sys, a disk-resident learned sparse retrieval system that bridges
+the gap between the high recall of in-memory inverted indexes and the practical
+memory constraints of large-scale deployments. \sys combines three complementary
+techniques. The \emph{Summary Inverted Index} (\sii) replaces per-posting-list
+traversal with global block ranking, precisely controlling the number of
+documents scored and thereby the number of disk reads. Forward index co-design
+--- interleaved per-document storage and \texttt{u8} scalar quantization ---
+halves page faults and shrinks the on-disk footprint from 4.5\,GB to 3.4\,GB,
+providing a $1.95\times$ cold-cache speedup. Singleton pruning of block
+summaries removes 45\% of summary terms (2.1\% of query-weighted energy),
+compressing in-memory summary structures by 53\% with a controlled 1.5\,pp
+recall trade-off.
+
+A key insight of this work is that the cost asymmetry between RAM and disk
+fundamentally reshapes the optimization landscape: per-document I/O cost is
+$9.5\times$ higher on disk than in memory, so each document evaluation saved by
+\sii is worth proportionally more. Combined, the three techniques reduce the
+in-memory footprint from 6.0\,GB to approximately 1.3\,GB while achieving
+$0.74$--$0.98\times$ the disk latency of \seismic at iso-recall on cold-cache
+EBS storage. At recall~0.92, \sii scores 665 documents in 3.2\,ms compared to
+\seismic's 750 in 3.8\,ms, with $2.3\times$ tighter tail latency.
+
+Several directions remain for future work. First, combining \sii with
+compact document codes (CDC) for pre-filtering could further reduce disk reads
+by rejecting candidates in RAM before issuing page faults. Second, deploying on
+NVMe storage with \texttt{io\_uring}-based asynchronous I/O would enable
+parallel fetches, potentially amplifying \sys's advantage. Finally, scaling to
+larger corpora such as MS~MARCO~v2 and web-scale collections will test whether
+the global block ranking paradigm maintains its effectiveness as corpus size
+grows.

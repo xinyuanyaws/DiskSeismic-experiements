@@ -1,0 +1,191 @@
+\section{Method}
+\label{sec:method}
+
+We present \sys, a disk-resident learned sparse retrieval system built on top of the \seismic index structure.
+\sys introduces three complementary ideas: (1)~a \emph{global block ranking} strategy called \sii (Summary Inverted Index) that decouples block selection from posting-list traversal order, (2)~forward-index layout co-design that reduces per-document disk I/O, and (3)~\emph{singleton pruning} of block summaries that compresses the RAM-resident index metadata.
+We show analytically that the per-document cost savings from~(1) are \emph{amplified} on disk, where page faults dominate latency.
+
+\subsection{Global Block Ranking with \sii}
+\label{sec:sii}
+
+\seismic processes posting lists sequentially: for each of the top-$q_c$ query terms (sorted by weight), it traverses the corresponding posting list, scores blocks via summary--query dot products, and prunes blocks whose summary score falls below $\alpha \cdot \theta$, where $\theta$ is the current $k$-th heap score and $\alpha \in (0,1]$ is the heap factor (Section~\ref{sec:bg-seismic}).
+This design has two inefficiencies.
+First, the threshold $\theta$ is weak during early posting lists---before enough documents have been scored to fill the top-$k$ heap---causing the pruning condition to admit mediocre blocks.
+Second, at high-recall operating points (low $\mathit{hf}$), the multiplicative discount renders the pruning condition vacuous: at $\alpha=0.50$, \seismic visits 6{,}451 documents per query versus only 655 at $\alpha=0.90$.
+
+\sii eliminates both inefficiencies by decoupling block selection from posting-list structure entirely.
+Rather than pruning blocks \emph{within} each posting list, \sii collects summary scores for \emph{all} blocks across all posting lists, then selects the globally top-$K'$ blocks by score.
+This guarantees that the scoring budget is allocated to the $K'$ most promising blocks regardless of which posting list they originate from.
+
+The algorithm proceeds in five phases (Algorithm~\ref{alg:sii}).
+
+\paragraph{Phase 1: Lookup table and summary computation.}
+Given a query $q$ with $n_q$ nonzero components, build a dense lookup table $L[t] = q_t$ for all vocabulary terms~$t$.
+Then, for each of the top-$q_c$ posting lists (selected by query weight, as in \seismic), compute the summary--query dot product for every block.
+Each posting list contributes approximately $n_{\mathit{pl}} / B$ blocks, where $n_{\mathit{pl}}$ is the posting list length and $B$ is the block size.
+For $q_c = 10$ posting lists on MS~MARCO, this phase processes roughly 4{,}000 blocks and takes approximately 127\,$\mu$s---identical to \seismic, since the summary representations are shared.
+
+\paragraph{Phase 2: Global block selection.}
+Collect all (block\_score, posting\_list\_id, block\_id) triples into a single array.
+Apply a linear-time partial sort (\texttt{select\_nth\_unstable} in Rust, equivalent to \textsc{IntroSelect}) to identify the top-$K'$ blocks by summary score.
+This requires $O(n)$ expected time for $n$ total blocks, taking only ${\sim}20\,\mu$s for $n \approx 4{,}000$---negligible compared to the scoring phase.
+
+\paragraph{Phase 3: Range collection and deduplication.}
+For each of the top-$K'$ blocks, retrieve the document ranges (contiguous byte offsets into the forward index).
+Deduplicate ranges that appear in multiple posting lists, so each document is scored at most once.
+
+\paragraph{Phase 4: Sorted disk access.}
+Sort the deduplicated document ranges by their forward-index byte offset.
+This converts a random access pattern into a largely sequential scan, reducing page faults when the forward index resides on disk.
+
+\paragraph{Phase 5: Document scoring.}
+For each document in the sorted ranges, compute the exact query--document dot product using the forward index and the precomputed lookup table~$L$.
+Maintain a min-heap of size~$k$ and return the top-$k$ results.
+
+\begin{algorithm}[t]
+\caption{\sii Search}
+\label{alg:sii}
+\begin{algorithmic}[1]
+\REQUIRE Query $q$, block budget $K'$, result size $k$
+\STATE Build dense lookup table $L[t] \leftarrow q_t$ for all terms $t$
+\STATE Compute summary--query dot products for top-$q_c$ posting lists
+\STATE Collect all $(\mathit{score}_b, \mathit{pl}_b, b)$ triples across posting lists
+\STATE Partial-sort to find top-$K'$ triples by $\mathit{score}_b$ \hfill $\triangleright$ $O(n)$ expected
+\STATE Collect document ranges from top-$K'$ blocks; deduplicate
+\STATE Sort ranges by forward-index byte offset \hfill $\triangleright$ sequential I/O
+\FOR{each document range $r$ in sorted order}
+    \STATE $s \leftarrow \sum_{t:\, r_t \neq 0} r_t \cdot L[t]$ \hfill $\triangleright$ sparse dot product
+    \STATE Update top-$k$ min-heap with $(s, \mathrm{docid}(r))$
+\ENDFOR
+\RETURN Top-$k$ results from heap
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Properties.}
+The block budget $K'$ directly and precisely controls the amount of work: $K'=25$ visits 543 documents on average, $K'=50$ visits 989, and $K'=200$ visits 3{,}275.
+Unlike \seismic's heap factor, which interacts non-linearly with query difficulty and posting-list ordering, $K'$ provides a predictable, monotonic knob for the recall--latency tradeoff.
+Furthermore, \sii always visits the globally best $K'$ blocks, whereas \seismic may waste budget on mediocre blocks in early posting lists before the threshold $\theta$ is strong enough to prune them.
+At high recall, the advantage is most pronounced: \seismic's pruning collapses ($\alpha=0.50$ scores 6{,}451 docs), while \sii with $K'=200$ achieves comparable recall (0.972 vs.\ 0.975) scoring only 3{,}275 documents.
+
+\subsection{Forward Index Layout Co-Design}
+\label{sec:fi-layout}
+
+The forward index stores the sparse vector representation of every document and is the dominant storage component, accounting for 54--69\% of total index size across configurations.
+When this structure resides on disk, the per-document access cost is determined by the number of page faults.
+We apply two complementary techniques to reduce this cost.
+
+\paragraph{Interleaved layout.}
+\seismic's default forward index uses a \emph{split} layout: all component identifiers (\texttt{u16}) are stored in one contiguous array and all impact values (\texttt{f16}) in a separate array.
+For \ndocs documents with an average of 126 nonzero entries, each array occupies approximately 2.2\,GB.
+Scoring a single document requires reading from two memory regions that are ${\sim}2.2$\,GB apart, incurring two page faults in a cold cache.
+
+We reorganize the forward index into an \emph{interleaved} layout that stores (\texttt{u16}~component, \texttt{f16}~value) pairs contiguously for each document.
+Each document's data occupies a single contiguous region of $\mathit{nnz} \times 4$ bytes (approximately 504 bytes for the average document), fitting within a single 4\,KB page.
+The file stores a per-document \texttt{u64} byte-offset array followed by the interleaved entries.
+Total file size is 4.55\,GB, modestly larger than the 4.2\,GB split baseline due to the offset array overhead.
+
+This layout change is lossless---recall is identical---and reduces per-document page faults from two to one.
+Measured cold-cache speedup is $1.27\times$ (median latency), with a residual $1.12\times$ benefit even in warm cache due to improved cache-line and TLB utilization.
+
+\paragraph{Scalar quantization to \texttt{u8}.}
+We further compress the forward index by quantizing impact values from \texttt{f16} (2~bytes) to \texttt{u8} (1~byte) using per-document scalar quantization.
+For each document~$d$, we store a single \texttt{f32} scale factor $s_d = \max_t d_t$ and represent each impact value as:
+\begin{equation}
+  \label{eq:u8-quant}
+  v_q = \left\lfloor \frac{d_t}{s_d} \times 255 + 0.5 \right\rfloor, \quad
+  \hat{d}_t = \frac{v_q}{255} \times s_d,
+\end{equation}
+where $v_q \in \{0, 1, \ldots, 255\}$ is the stored code and $\hat{d}_t$ is the reconstructed value.
+Each document's on-disk representation consists of $\mathit{nnz}$ interleaved (\texttt{u16}~component, \texttt{u8}~value) pairs followed by the \texttt{f32} scale factor, preceded by a \texttt{u32} byte offset in the file header.
+
+The compressed file occupies 3.4\,GB, a 25\% reduction from the 4.55\,GB interleaved \texttt{f16} layout and a 19\% reduction from the 4.2\,GB split baseline.
+Per-document size drops from $\mathit{nnz} \times 4$ bytes to $\mathit{nnz} \times 3 + 4$ bytes.
+The quantization error is small: recall@10 drops by only 0.2 percentage points (from 0.8996 to 0.8976 at the $K'=25$ operating point).
+
+Combining both techniques yields a $1.95\times$ cold-cache speedup relative to the split \texttt{f16} baseline: the interleaved layout halves the page faults and \texttt{u8} quantization reduces the per-page data footprint, allowing more documents to be served from each 4\,KB page.
+
+\subsection{Singleton Pruning of Block Summaries}
+\label{sec:singleton}
+
+When the forward index moves to disk, the block summaries become the dominant RAM-resident component.
+In \seismic's default configuration ($\sigma_e = 0.4$), summaries consume 2{,}975\,MB---nearly half the total in-memory footprint.
+We observe that a large fraction of summary terms are \emph{singletons}: terms whose maximum value within a block comes from a single document.
+
+\paragraph{Profiling.}
+Across all blocks in the MS~MARCO index, 45.1\% of summary terms are singletons.
+Despite this prevalence, singletons contribute only 2.1\% of the query-weighted dot product between summaries and queries.
+The explanation is structural: a singleton term's maximum value in the block equals the single contributing document's value for that term.
+As an upper bound on other documents' scores, this term contributes nothing---those documents have zero weight for it.
+The singleton's only function is to raise the summary score for the one document that has it, but since block pruning operates at the block level (not the document level), this distinction is wasted: the block is either visited or not.
+Empirically, singletons contribute 0.0\% additional pruning power when used in a dual-bound pruning scheme---removing them does not change the set of pruned blocks.
+
+\paragraph{Method.}
+During index construction, after computing the energy-preserving summary for each block, we filter out every component whose maximum is attained by exactly one document in the block.
+This is controlled by a single boolean flag at build time and requires no changes to the search algorithm.
+
+\paragraph{Impact.}
+Singleton pruning reduces summary memory from 2{,}975\,MB to 1{,}381\,MB ($-53.5$\%).
+With the lower summary energy parameter $\sigma_e = 0.4$, the combined reduction reaches an estimated 648\,MB---a $4\times$ compression from the baseline.
+The recall cost is approximately 1.5 percentage points at the same operating point (e.g., recall drops from 0.918 to 0.900 at $K' = 25$), which is recoverable by modestly increasing~$K'$.
+The total in-memory footprint with singleton pruning, the forward index on disk, and posting-list metadata is approximately 1.2\,GB---small enough for a single commodity server to index tens of millions of documents.
+
+\subsection{Analysis: Disk Amplification of Document Reduction}
+\label{sec:analysis}
+
+The key analytical insight underlying \sys is that \sii's document-count reduction translates into a \emph{larger} latency improvement on disk than in RAM.
+We formalize this observation with a simple cost model.
+
+\paragraph{Cost model.}
+Model per-query latency as:
+\begin{equation}
+  \label{eq:latency-model}
+  T = C_{\mathrm{fixed}} + n_{\mathrm{docs}} \cdot C_{\mathrm{doc}},
+\end{equation}
+where $C_{\mathrm{fixed}}$ is the cost of summary computation, partial sort, and range collection (independent of storage medium), $n_{\mathrm{docs}}$ is the number of documents scored, and $C_{\mathrm{doc}}$ is the per-document scoring cost.
+
+In RAM, each forward-index access incurs an L3 cache miss, giving $C_{\mathrm{doc}} \approx 0.5\,\mu$s.
+On disk (cold EBS), each access incurs a page fault, giving $C_{\mathrm{doc}} \approx 4.7\,\mu$s---a $9.5\times$ increase.
+The fixed cost is $C_{\mathrm{fixed}} \approx 135\,\mu$s in both settings, since summary computation operates on resident posting-list data.
+
+\paragraph{Amplification effect.}
+Let $r = n_{\mathrm{docs}}^{\sii} / n_{\mathrm{docs}}^{\seismic}$ denote the document ratio at an iso-recall operating point.
+The latency ratio between \sii and \seismic is:
+\begin{equation}
+  \label{eq:lat-ratio}
+  \frac{T^{\sii}}{T^{\seismic}}
+  = \frac{C_{\mathrm{fixed}} + r \cdot n_{\mathrm{docs}} \cdot C_{\mathrm{doc}}}
+         {C_{\mathrm{fixed}} + n_{\mathrm{docs}} \cdot C_{\mathrm{doc}}}.
+\end{equation}
+Define $\alpha = C_{\mathrm{fixed}} \,/\, (n_{\mathrm{docs}} \cdot C_{\mathrm{doc}})$ as the ratio of fixed overhead to variable scoring cost.
+Then:
+\begin{equation}
+  \label{eq:lat-ratio-alpha}
+  \frac{T^{\sii}}{T^{\seismic}} = \frac{\alpha + r}{1 + \alpha}.
+\end{equation}
+
+When $C_{\mathrm{doc}}$ is small (RAM), $\alpha$ is large.
+At a typical operating point with $n_{\mathrm{docs}} = 655$, we have $\alpha_{\mathrm{RAM}} = 135 \,/\, (655 \times 0.5) = 0.41$, so the fixed overhead accounts for 29\% of total latency.
+The latency ratio is diluted toward~1.0:
+\begin{equation}
+  \left.\frac{T^{\sii}}{T^{\seismic}}\right|_{\mathrm{RAM}}
+  = \frac{0.41 + r}{1.41}.
+\end{equation}
+
+When $C_{\mathrm{doc}}$ is large (disk), $\alpha$ is small.
+We have $\alpha_{\mathrm{disk}} = 135 \,/\, (655 \times 4.7) = 0.044$, so the fixed overhead accounts for only 4\% of total latency.
+The latency ratio closely tracks the document ratio:
+\begin{equation}
+  \left.\frac{T^{\sii}}{T^{\seismic}}\right|_{\mathrm{disk}}
+  = \frac{0.044 + r}{1.044} \approx r.
+\end{equation}
+
+\paragraph{Empirical validation.}
+We validate this analysis empirically in Section~\ref{sec:amplification} (Table~\ref{tab:amplification}).
+Across six iso-recall operating points, the disk latency ratio tracks the document ratio within 3 percentage points on average, while the RAM latency ratio is systematically diluted toward~1.0.
+For example, a $0.69\times$ document ratio produces a $0.67\times$ latency ratio on disk (nearly one-to-one) but only a $0.80\times$ ratio in RAM.
+
+This amplification effect is the fundamental reason \sys is effective.
+\sii's global block ranking reduces the number of scored documents by 14--31\% at iso-recall, and on disk---where each saved document avoids a ${\sim}4.7\,\mu$s page fault rather than a ${\sim}0.5\,\mu$s cache miss---this translates nearly one-to-one into latency reduction.
+The forward-index layout optimizations from Section~\ref{sec:fi-layout} further reduce $C_{\mathrm{doc}}$ on disk by halving page faults (interleaved layout) and shrinking the per-page data footprint (\texttt{u8} quantization), compounding with \sii's document-count savings to achieve up to $1.95\times$ cold-cache speedup over the baseline.
+Meanwhile, singleton pruning (Section~\ref{sec:singleton}) reduces the dominant in-memory component---the block summaries---from 2{,}975\,MB to 648\,MB, bringing the total resident footprint to ${\sim}1.3$\,GB.
+Together, these three techniques address all three resource dimensions: \sii reduces I/O \emph{count}, layout co-design reduces I/O \emph{cost}, and singleton pruning reduces \emph{memory}.

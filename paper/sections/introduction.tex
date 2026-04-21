@@ -1,0 +1,50 @@
+\section{Introduction}
+
+Learned sparse retrieval models such as SPLADE~\cite{splade,spladev2}, DeepImpact~\cite{deepimpact}, and uniCOIL~\cite{unicoil} have emerged as a compelling paradigm for first-stage retrieval.
+These models encode queries and documents as high-dimensional sparse vectors over the vocabulary space, where each non-zero dimension corresponds to a token and its learned importance weight.
+The resulting representations are naturally compatible with inverted index structures, enabling sub-linear retrieval while achieving effectiveness competitive with dense retrievers.
+SEISMIC~\cite{seismic} is a recent system that achieves state-of-the-art latency--recall tradeoffs for learned sparse retrieval by organizing posting lists into blocks of geometrically similar documents and attaching quantized \emph{summary} vectors to each block.
+At query time, \seismic{} computes a dot product between the query and each block's summary to obtain an upper bound on the exact scores within that block, pruning blocks whose summary score falls below the current top-$k$ threshold.
+This coupled scoring-pruning feedback loop---where each exact document score tightens the pruning threshold, which in turn reduces the number of subsequent exact evaluations---is the key to \seismic{}'s efficiency.
+
+However, \seismic{}'s memory footprint presents a significant barrier to deployment at scale.
+On MS~MARCO v1 (\ndocs{} documents, SPLADE-\textsc{cocondenser} representations with 126 average non-zero dimensions per document), a \seismic{} index requires 6--8\,GB of RAM depending on configuration.
+The \emph{forward index}---which stores the full sparse vector for every document to enable exact scoring during retrieval---accounts for 54--69\% of this total, or approximately 4.3\,GB.
+At web scale, the problem compounds: a corpus of 100M documents would require roughly 70\,GB, and a billion-document collection would demand on the order of 800\,GB.
+These figures far exceed the RAM capacity of commodity servers, making per-machine deployment of \seismic{} impractical for large-scale search services without expensive infrastructure or extensive sharding.
+
+Moving the forward index to disk is a natural solution, but sparse vectors pose unique challenges that distinguish them from the dense retrieval setting.
+DiskANN~\cite{diskann} demonstrated that disk-resident approximate nearest neighbor search is feasible for dense vectors by maintaining compact product quantization (PQ) codes in RAM for distance estimation, fetching full vectors from disk only for a small candidate set.
+Sparse vectors, however, resist product quantization: their 30K-dimensional space with only ${\sim}$130 active dimensions creates a combinatorial term activation structure that PQ's subspace decomposition cannot capture.
+Beyond the compression challenge, \seismic{}'s access pattern is fundamentally hostile to disk I/O.
+Each exact document score evaluation reads only the ${\sim}$500 bytes of a document's sparse vector, yet this data occupies a small fraction of a 4\,KB disk page, wasting the vast majority of each I/O operation.
+Worse, documents are scored in an order dictated by the posting list traversal---not by their physical location on disk---resulting in effectively random access.
+Most critically, \seismic{}'s coupled scoring-pruning feedback loop constrains I/O optimization: any attempt to batch, reorder, or decouple disk reads from the scoring sequence breaks the feedback loop that drives pruning, causing the candidate pool to balloon and overall latency to increase.
+Prior work on efficient inverted index traversal, including MaxScore~\cite{maxscore}, WAND~\cite{wand}, and BMW~\cite{bmw}, addresses term-at-a-time or document-at-a-time pruning for bag-of-words scoring, but does not consider the block-organized structure or summary-based pruning that characterize learned sparse retrieval systems like \seismic{}.
+
+In this paper, we propose \sys{}, a disk-resident learned sparse retrieval system built on three key ideas.
+First, we introduce the \emph{Summary Inverted Index} (\sii{}), which replaces \seismic{}'s per-posting-list sequential block traversal with \emph{global block ranking}.
+Rather than traversing each posting list independently and relying on a running top-$k$ threshold for pruning, \sii{} collects block--query summary dot products across \emph{all} posting lists in a single pass, then partial-sorts these scores to select the top-$K'$ blocks globally.
+Only the documents within these $K'$ blocks are scored exactly.
+This decouples block selection from posting list structure, giving the system precise, tunable control over the exact-scoring budget---and, by extension, over the number of disk reads.
+Second, we co-design the forward index layout for disk access.
+An interleaved per-document storage format---where each document's term IDs and quantized values are stored contiguously---ensures that scoring a document requires reading from a single page rather than two disjoint regions, halving page faults compared to a split layout.
+Additionally, \texttt{u8} scalar quantization of impact values reduces the forward index file from 4.5\,GB to 3.4\,GB, improving I/O throughput proportionally.
+Third, we introduce \emph{singleton pruning} of block summaries: removing terms that appear in only a single document per block.
+These singletons constitute 45\% of all summary terms yet contribute only 2.1\% of query-weighted energy, making them ineffective for block-level pruning.
+Removing them cuts summary memory by 53\% (from 2{,}975\,MB to 1{,}381\,MB) with a controlled recall trade-off of approximately 1.5 percentage points, which is recoverable by adjusting the block budget~$K'$.
+
+The key insight underlying \sys{}'s effectiveness is that \sii{}'s advantage over \seismic{} is \emph{amplified} on disk.
+At iso-recall operating points, \sii{} consistently scores fewer documents than \seismic{} (0.51--0.94$\times$).
+In RAM, each saved evaluation saves approximately $0.5\,\mu$s of compute; on disk under cold-cache conditions (cloud block storage), each saved evaluation saves $4.7\,\mu$s---a $9.5\times$ larger per-document payoff.
+Meanwhile, the fixed overhead of summary computation (${\sim}135\,\mu$s) is negligible on disk, where it represents only 4\% of total latency, compared to 29\% in RAM.
+Consequently, \sii{}'s document-count reduction translates almost linearly to disk latency reduction, amplifying its advantage from $0.80$--$0.96\times$ in RAM to $0.67$--$0.84\times$ on disk relative to \seismic{}.
+
+In summary, we make the following contributions:
+\begin{itemize}
+    \item We propose the \emph{Summary Inverted Index} (\sii{}), a global block ranking algorithm for learned sparse retrieval that decouples block selection from posting list traversal, enabling precise control over the exact-scoring budget.
+    \item We co-design a disk-friendly forward index layout combining interleaved per-document storage and \texttt{u8} scalar quantization, halving page faults and reducing file size by 25\%.
+    \item We introduce \emph{singleton pruning} of block summaries, an analysis-driven compression technique that removes 45\% of summary terms (contributing only 2.1\% of query-weighted energy) to reduce summary RAM by 53\%.
+    \item We provide an analysis of \emph{disk amplification}: the mechanism by which document-count reduction yields disproportionately larger latency gains on disk than in RAM, due to the shift from compute-dominated to I/O-dominated cost structure.
+    \item We present a comprehensive evaluation on MS~MARCO v1 (\ndocs{} documents, \nq{} queries) demonstrating that \sys{} achieves $0.74$--$0.98\times$ the disk latency of \seismic{} at iso-recall with all optimizations combined, reducing total in-memory footprint to ${\sim}1.2$\,GB.
+\end{itemize}
