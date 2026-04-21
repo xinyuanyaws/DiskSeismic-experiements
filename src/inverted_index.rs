@@ -1031,7 +1031,7 @@ impl MmapForwardIndex {
 
     /// Batch prefetch: issue one madvise per region covering all ranges.
     /// Ranges must be sorted. Merges overlapping/adjacent page-aligned regions.
-    fn prefetch_batch(&self, ranges: &[std::ops::Range<usize>]) {
+    pub fn prefetch_batch(&self, ranges: &[std::ops::Range<usize>]) {
         if ranges.is_empty() {
             return;
         }
@@ -1110,7 +1110,7 @@ impl MmapForwardIndex {
 
     /// Compute dot product between a doc vector (from mmap) and a dense query lookup table.
     #[inline]
-    fn dot_with_lookup(&self, range: &std::ops::Range<usize>, lookup: &[f32]) -> f32 {
+    pub fn dot_with_lookup(&self, range: &std::ops::Range<usize>, lookup: &[f32]) -> f32 {
         let components = self.components_slice(range);
         let values = self.values_slice(range);
         let mut score = 0.0f32;

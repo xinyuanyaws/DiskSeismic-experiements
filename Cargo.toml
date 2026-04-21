@@ -59,5 +59,17 @@ path = "src/bin/cdc_cold_bench.rs"
 name = "disk_sim"
 path = "src/bin/disk_sim.rs"
 
+[[bin]]
+name = "sii_bench"
+path = "src/bin/sii_bench.rs"
+
+[[bin]]
+name = "sii_disk_bench"
+path = "src/bin/sii_disk_bench.rs"
+
+[[bin]]
+name = "sii_eval"
+path = "src/bin/sii_eval.rs"
+
 [profile.release]
 lto = true
