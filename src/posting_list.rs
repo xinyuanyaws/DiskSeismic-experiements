@@ -9,8 +9,8 @@ use crate::index_traits::{
     ComponentFor, EncoderFor, SeismicBuildDataset, SeismicSearchDataset, ValueFor,
 };
 use crate::utils::{
-    KHeap, do_random_kmeans_on_docids, do_random_kmeans_on_docids_ii_approx_dot_product,
-    do_random_kmeans_on_docids_ii_dot_product,
+    KHeap, do_random_kmeans_on_docids, do_random_kmeans_on_docids_ii_approx_cosine,
+    do_random_kmeans_on_docids_ii_approx_dot_product, do_random_kmeans_on_docids_ii_dot_product,
 };
 
 use itertools::Itertools;
@@ -469,6 +469,68 @@ impl<C: ComponentType> PostingList<C> {
         }
     }
 
+    /// Same as `search_ee_stats` but visits blocks best-first (summary dot
+    /// descending). Mirrors `sort_and_search_ee`; used for the first query
+    /// term when `first_sorted` is set, so the heap threshold rises faster.
+    /// With M=MAX/alpha=0/adaptive=false this is traversal-identical to
+    /// `sort_and_search` (the path real `search(first_sorted=true)` uses).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sort_and_search_ee_stats<'e, 'q, S>(
+        &self,
+        evaluator: &mut <EncoderFor<S> as VectorEncoder>::Evaluator<'e>,
+        query: &SparseVectorView<'q, C, f32>,
+        k: usize,
+        heap_factor: f32,
+        heap: &mut KHeap<ScoredRange<DotProduct>>,
+        visited: &mut FxHashSet<usize>,
+        forward_index: &'e S,
+        early_exit_m: usize,
+        early_exit_alpha: f32,
+        adaptive_m: bool,
+        stats: &mut EeStats,
+    ) where
+        S: SeismicSearchDataset,
+    {
+        let dots = self.summaries().distances(query);
+        let dots: Vec<_> = dots
+            .into_iter()
+            .enumerate()
+            .sorted_unstable_by(|&(_, a), &(_, b)| b.total_cmp(&a))
+            .collect();
+
+        for (block_id, dot) in dots {
+            stats.total_blocks += 1;
+            if heap.len() == k && dot < heap_factor * heap.peek().distance.distance() {
+                let block_offsets = self.block_offsets();
+                let block_docs =
+                    block_offsets[block_id + 1] - block_offsets[block_id];
+                stats.pruned_blocks += 1;
+                stats.pruned_docs += block_docs;
+                continue;
+            }
+
+            let block_offsets = self.block_offsets();
+            let packed_posting_block =
+                &self.packed_postings()[block_offsets[block_id]..block_offsets[block_id + 1]];
+
+            stats.visited_blocks += 1;
+            stats.total_docs_in_visited += packed_posting_block.len();
+
+            self.evaluate_posting_block_ee_stats(
+                evaluator,
+                packed_posting_block,
+                heap,
+                visited,
+                forward_index,
+                k,
+                early_exit_m,
+                early_exit_alpha,
+                if adaptive_m { dot } else { 0.0 },
+                stats,
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn evaluate_posting_block_ee_stats<'e, S>(
         &self,
@@ -774,6 +836,15 @@ impl<C: ComponentType> PostingList<C> {
             ),
             ClusteringAlgorithm::RandomKmeansInvertedIndexApprox { doc_cut } => {
                 do_random_kmeans_on_docids_ii_approx_dot_product(
+                    posting_list,
+                    n_centroids,
+                    dataset,
+                    min_cluster_size,
+                    doc_cut,
+                )
+            }
+            ClusteringAlgorithm::RandomKmeansInvertedIndexApproxCosine { doc_cut } => {
+                do_random_kmeans_on_docids_ii_approx_cosine(
                     posting_list,
                     n_centroids,
                     dataset,

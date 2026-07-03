@@ -46,6 +46,7 @@ toolkit = { git = "https://github.com/rossanoventurini/toolkit.git" }
 mem_dbg = "0.3.0"
 memmap2 = "0.9"
 libc = "0.2"
+bincode = { version = "2.0", features = ["serde"] }
 
 [[bin]]
 name = "perf_inverted_index"
@@ -71,5 +72,53 @@ path = "src/bin/sii_disk_bench.rs"
 name = "sii_eval"
 path = "src/bin/sii_eval.rs"
 
+[[bin]]
+name = "sii_ram_bench"
+path = "src/bin/sii_ram_bench.rs"
+
+[[bin]]
+name = "dump_split_index"
+path = "src/bin/dump_split_index.rs"
+
+[[bin]]
+name = "sii_disk_eval"
+path = "src/bin/sii_disk_eval.rs"
+
+[[bin]]
+name = "seismic_profile"
+path = "src/bin/seismic_profile.rs"
+
+[[bin]]
+name = "seismic_profile_evaluator"
+path = "src/bin/seismic_profile_evaluator.rs"
+
+[[bin]]
+name = "test_hw_prefetch"
+path = "src/bin/test_hw_prefetch.rs"
+
+[[bin]]
+name = "seismic_disk_eval"
+path = "src/bin/seismic_disk_eval.rs"
+
+[[bin]]
+name = "ee_recall_sweep"
+path = "src/bin/ee_recall_sweep.rs"
+
+[[bin]]
+name = "seismic_docs_profile"
+path = "src/bin/seismic_docs_profile.rs"
+
 [profile.release]
 lto = true
+
+[[bin]]
+name = "block_stats"
+path = "src/bin/block_stats.rs"
+
+[[bin]]
+name = "build_knn"
+path = "src/bin/build_knn.rs"
+
+[[bin]]
+name = "export_knn_flat"
+path = "src/bin/export_knn_flat.rs"

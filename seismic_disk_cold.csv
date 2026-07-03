@@ -1,0 +1,2 @@
+recall,avg_us,p50_us,p95_us,docs_per_q,blocks_per_q,summary_us,prefetch_us,score_us
+0.920600,152589,119470,370358,630,28,51,3876,109696

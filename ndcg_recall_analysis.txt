@@ -1,0 +1,139 @@
+================================================================================
+NDCG vs RECALL RELATIONSHIP ANALYSIS (MS MARCO, coCondenser, qc=7)
+================================================================================
+
+1. CONDITIONAL NDCG IS NEARLY CONSTANT
+================================================================================
+
+  NDCG = recall × conditional_NDCG
+  
+  Conditional NDCG = avg(1/log2(rank+1)) over queries where relevant doc IS found
+  
+  SII:     0.6757 (K'=10) → 0.6684 (K'=100) = -0.007 drift (1.1%)
+  SEISMIC: 0.6792 (hf=1.10) → 0.6682 (hf=0.70) = -0.011 drift (1.6%)
+
+  Both algorithms exhibit near-constant conditional NDCG across their entire
+  operating range.
+
+2. MATHEMATICAL DERIVATION
+================================================================================
+
+  At config level L, let F(L) = found queries, Delta = newly found at L+1.
+  
+  CondNDCG(L+1) = [F(L)×c_inc + Delta×c_new] / [F(L) + Delta]
+  
+  where:
+    c_inc = avg NDCG of incumbent queries (adjusted for displacement)
+    c_new = avg NDCG of newly-found queries
+  
+  Change per step = O(Delta/F × |c_new - c_inc|)
+                  ≈ O(0.026 × 0.11) = O(0.003) per step
+
+  Example (SII K'=10 → K'=25):
+    F(L) = 4505, Delta = 122, F(L+1) = 4627
+    c_inc = 0.6757, c_new = 0.5656
+    CondNDCG(L+1) = [4505×0.673 + 122×0.566] / 4627 = 0.670
+    Change: -0.005 (-0.8%)
+
+3. THREE SIMULTANEOUS SUPPRESSIONS
+================================================================================
+
+  A) Delta/F is tiny (2-3% per step):
+     64.5% of queries found at K'=10. Subsequent steps add only 1-3%.
+     The "easy bulk" permanently dominates the denominator.
+
+  B) c_new − c_inc gap is moderate (0.11):
+     New queries enter at avg rank ~4.5 (NDCG=0.55) vs incumbents at
+     rank ~3 (NDCG=0.67). Only 16% worse, multiplied by 2.6% weight.
+
+  C) 90% of new candidates score BELOW the relevant doc:
+     New docs from later blocks average score 20.4 vs relevant doc 24.2.
+     They displace rank 9-10 docs, not the relevant doc.
+     Only 9-15% of new entries land above the relevant doc.
+
+4. PER-TRANSITION DATA (SII qc=7)
+================================================================================
+
+Transition      | Newly   Lost  Displaced  Improved  Stable | Net ΔNDCG/query
+----------------|-------------------------------------------|-----------------
+K'10->15        |   117     45        201         2    4257 |  +0.005168
+K'15->20        |    50     24         87         3    4463 |  +0.001706
+K'20->25        |    41     17         60         1    4525 |  +0.002386
+K'25->30        |    34     13         28         1    4585 |  +0.001949
+K'30->40        |    28      7         52         0    4589 |  +0.001008
+K'40->50        |    18      4         36         0    4629 |  +0.000819
+K'50->75        |    24      5         37         0    4641 |  +0.001331
+K'75->100       |     6      3         16         0    4683 |  +0.000116
+
+5. PER-TRANSITION DATA (SEISMIC qc=7)
+================================================================================
+
+Transition      | Newly   Lost  Displaced  Improved  Stable | Net ΔNDCG/query
+----------------|-------------------------------------------|-----------------
+hf1.10->1.05    |   150     66        167        11    4183 |  +0.006385
+hf1.05->1.00    |   134     44        168         6    4293 |  +0.005973
+hf1.00->0.95    |    72     43        138         5    4415 |  +0.002352
+hf0.95->0.90    |    57     23         93         4    4510 |  +0.002343
+hf0.90->0.85    |    35     17         69         0    4578 |  +0.001418
+hf0.85->0.80    |    23      5         44         0    4633 |  +0.000843
+hf0.80->0.75    |    13      6         29         0    4665 |  +0.000393
+hf0.75->0.70    |     5      4         12         0    4691 |  +0.000223
+
+6. DISPLACEMENT RATES
+================================================================================
+
+  SII:     517 displaced / 36896 transitions = 1.4%
+           118 lost (found→not-found)
+  SEISMIC: 720 displaced / 36714 transitions = 2.0%
+           208 lost (found→not-found)
+
+  Displacement tax (fraction of new-find NDCG gain eaten by displacement):
+    SII:     13-27% per step
+    SEISMIC: 18-24% per step
+
+7. FOUND QUERY COUNTS
+================================================================================
+
+  SII (qc=7):
+    K'=10: 4505   K'=15: 4577   K'=20: 4603   K'=25: 4627
+    K'=30: 4648   K'=40: 4669   K'=50: 4683   K'=75: 4702   K'=100: 4705
+  
+  SEISMIC (qc=7):
+    hf=1.10: 4427  hf=1.05: 4511  hf=1.00: 4601  hf=0.95: 4630
+    hf=0.90: 4664  hf=0.85: 4682  hf=0.80: 4700  hf=0.75: 4707  hf=0.70: 4708
+  
+  Total queries with qrels: 6980
+
+8. WHY NEW DOCS LAND BELOW THE RELEVANT DOC
+================================================================================
+
+  SII K'10→25: 90.2% of new top-10 entries score below relevant doc
+  SII K'25→50: 91.1%
+  SII K'50→100: 91.0%
+  SEISMIC hf1.10→0.95: 85.5%
+  SEISMIC hf0.95→0.80: 84.8%
+  SEISMIC hf0.80→0.70: 89.3%
+
+  Relevant doc's score percentile among top-10 candidates: median 80th
+  (scores higher than 80% of other docs in its top-10)
+  
+  Average relevant doc score: 24.2
+  Average newly-entering doc score: 19.9-20.4
+  Gap: ~4 points (too large to displace)
+
+9. CONCLUSION
+================================================================================
+
+  NDCG ≈ recall × 0.67 on MS MARCO with single-relevance qrels.
+  The NDCG curve shape is entirely determined by the recall curve shape.
+  Conditional NDCG drifts by only 1% because:
+    - The "easy" 64.5% bulk dominates and its ranks never change
+    - New queries are only 2-3% of the pool per step
+    - 90% of new candidates are too weak to displace the relevant doc
+  
+  This relationship holds equally for both SII and SEISMIC because it's
+  driven by dataset properties (single-relevance, score hierarchy), not
+  algorithm properties.
+
+  Knee detection (Kneedle) confirms: recall knee = NDCG knee at identical
+  latency for all tested query_cuts (4-7) and both algorithms.

@@ -1,0 +1,115 @@
+EXPERIMENT TRACKER
+==================
+
+DATASET & INDEX
+  Dataset:              MS MARCO (coCondenser embeddings)
+  Vectors:              8,841,823
+  Dimensions:           30,511
+  Avg components/vec:   119.96
+  Queries:              6,980
+  Index build time:     202s build + 12s save = 214s total
+  Index size:           5.88 GB
+  Forward index (FI):   4.31 GB (page-cacheable)
+  Summaries + PLs:      2.00 GB (always RAM-resident)
+  Machine:              48 cores, 186 GB RAM, SSD
+
+================================================================================
+
+EXP 1: LATENCY vs RECALL + NDCG (PURE RAM)
+  Status:               DONE
+  Metrics:              avg_latency_us, recall@10, ndcg@10
+  Data:                 benchmark_results.csv (filter: experiment=exp1_ram)
+  Graphs:               plot_seismic_recall_ndcg.png, plot_sii_recall_ndcg.png
+
+  SEISMIC:
+    Binary:             perf_inverted_index (calls search())
+    Sweep:              query_cut=[2..10], heap_factor=[0.70..1.10, step 0.05]
+    Configs:            81 points
+    Best @0.9 recall:   qc=3, hf=0.90, latency=177us
+
+  SII:
+    Binary:             sii_ram_bench (calls sii_search())
+    Sweep:              query_cut=[3..10], K'=[10,15,20,25,30,40,50,75,100,150,200]
+    Configs:            88 points
+    Best @0.9 recall:   qc=4, K'=20, latency=284us
+
+  Findings:
+    - SEISMIC faster in RAM (progressive pruning reduces docs scored)
+    - SII slower (scores all docs in K' blocks, no early exit)
+    - NDCG nearly flat (0.40-0.45) across all configs
+
+--------------------------------------------------------------------------------
+
+EXP 2: SII LATENCY vs RAM BUDGET (DISK, CGROUP-CONTROLLED)
+  Status:               NOT STARTED
+  Metrics:              avg_latency_us, p50, p95, recall@10, ndcg@10
+
+  Goal: Fix SII params at ~0.9 recall, shrink page cache, measure latency growth.
+        SEISMIC is excluded — it always runs pure RAM (search() operates on
+        in-memory forward index). Only SII has a disk-optimized path
+        (sorted FI access + batch prefetch).
+
+  SII:
+    Binary:             sii_disk_bench (calls sii_disk_search())
+    Fixed:              qc=4, K'=20
+
+  RAM budgets (MB):     7000, 6000, 5000, 4000, 3500, 3000, 2700, 2500
+  Fixed overhead:       ~2.5 GB (summaries + PLs + process)
+  FI to cache:          4.31 GB
+
+  Method: cgroup v2 memory.max = fixed_overhead + page_cache_budget
+
+--------------------------------------------------------------------------------
+
+EXP 3: SKIP-SINGLETONS INDEX — LATENCY vs RECALL + NDCG (RAM + DISK)
+  Status:               NOT STARTED
+  Metrics:              avg_latency_us, p50, p95, recall@10, ndcg@10, index_size
+
+  Goal: Rebuild index with --skip-singletons, measure impact on index size,
+        summary quality, and recall-latency tradeoff for both RAM and disk.
+        skip_singletons removes singleton terms from summaries, reducing
+        summary size but potentially degrading block-level routing quality.
+
+  INDEX BUILD:
+    Command:            build_inverted_index ... --skip-singletons
+    Parameters:         Same as current index (n_postings=4000, etc.)
+    Expected change:    Smaller summaries → smaller index → faster summary eval
+                        but possibly worse block pruning → more docs scored
+
+  PART A: Pure RAM
+    SEISMIC:
+      Binary:           perf_inverted_index (calls search())
+      Sweep:            query_cut=[3..10], heap_factor=[0.70..1.10]
+    SII:
+      Binary:           sii_ram_bench (calls sii_search())
+      Sweep:            query_cut=[3..10], K'=[10..200]
+
+  PART B: SII Disk (cgroup-controlled, fixed params at ~0.9 recall)
+    SII only (SEISMIC excluded — always pure RAM):
+      Binary:           sii_disk_bench (calls sii_disk_search())
+      Fixed:            qc=4, K'=20
+      RAM budgets (MB): 7000, 6000, 5000, 4000, 3500, 3000, 2700, 2500
+
+  COMPARISON:
+    - Index size: skip_singletons vs no-skip (expect ~10-20% smaller summaries)
+    - Recall at same latency: does smaller summary hurt routing?
+    - Disk performance: fewer bytes to cache → better page cache utilization?
+
+================================================================================
+
+FILE INDEX
+  benchmark_results.csv         Master data (all experiments)
+  index_build_results.csv       Index build params + timing
+  plot_seismic_recall_ndcg.png  Exp 1: SEISMIC graph
+  plot_sii_recall_ndcg.png      Exp 1: SII graph
+  bench_ram_baseline.sh         Script: SEISMIC pure RAM
+  bench_sii_ram.sh              Script: SII pure RAM (multi query_cut)
+  compute_ndcg.py               Utility: NDCG@10 from result .tsv
+  src/bin/sii_ram_bench.rs      SII pure RAM binary
+  src/bin/sii_disk_bench.rs     SII disk binary (existing)
+  src/bin/disk_sim.rs           SEISMIC disk binary (existing)
+
+CSV SCHEMA
+  experiment,method,storage,ram_budget_mb,param_name,param_value,query_cut,k,
+  n_queries,avg_latency_us,p50_latency_us,p95_latency_us,recall_at_10,
+  ndcg_at_10,docs_scored_per_query,index_build_time_s,index_size_bytes,date

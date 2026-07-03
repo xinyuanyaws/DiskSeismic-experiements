@@ -115,6 +115,10 @@ pub enum ClusteringAlgorithm {
     RandomKmeans {},
     RandomKmeansInvertedIndex { pruning_factor: f32, doc_cut: usize },
     RandomKmeansInvertedIndexApprox { doc_cut: usize },
+    /// Identical to `RandomKmeansInvertedIndexApprox` except the centroid argmax is
+    /// taken on cosine similarity (dot / centroid L2 norm) instead of raw dot product.
+    /// The document norm is constant across centroids for a fixed doc, so it is omitted.
+    RandomKmeansInvertedIndexApproxCosine { doc_cut: usize },
 }
 
 impl Default for ClusteringAlgorithm {

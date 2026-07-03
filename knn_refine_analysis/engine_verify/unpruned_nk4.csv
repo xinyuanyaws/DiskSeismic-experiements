@@ -1,0 +1,3 @@
+query_cut,heap_factor,n_knn,recall_at_10,avg_latency_us,docs_per_query
+3,0.70,4,0.9622,559,2415.2
+10,0.70,4,0.9843,824,3235.2

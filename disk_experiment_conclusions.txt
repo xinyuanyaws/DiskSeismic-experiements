@@ -1,0 +1,175 @@
+================================================================================
+SII Disk-Resident Forward Index: Experiment Conclusions
+================================================================================
+Date: 2026-06-08
+Dataset: MS MARCO coCondenser (8.8M docs, 6.3 GB full index)
+Hardware: AMD EPYC 7R32 (Zen 2), EBS gp3 storage
+Config: query_cut=5, K'=25/50/75/100, k=10
+
+================================================================================
+1. EXPERIMENTAL SETUP
+================================================================================
+
+Split index into:
+  - Fixed overhead (posting lists + config): 2.00 GB (RAM-resident)
+  - Forward index v2 (interleaved per-doc layout): 4.31 GB (mmap from disk)
+
+Interleaved layout: each doc stores [components: nnz×u16][values: nnz×f16]
+contiguously. Average doc = 120 nnz × 4 bytes = 480 bytes. One page fault
+covers both components and values for most docs.
+
+Ten experimental conditions tested:
+  A. RAM evaluator (baseline)     — full index in heap, FMA-vectorized scoring
+  B. RAM manual lookup            — full index in heap, scalar lookup scoring
+  C. Disk 7 GB cgroup (warm)      — mmap FI, per-doc madvise, evaluator scoring
+  D. Disk warm batch              — mmap FI, batch madvise + hw prefetch, manual lookup
+  E. Disk cold (evict per query)  — mmap FI, batch madvise + hw prefetch, manual lookup
+  F. Disk 2.5 GB cgroup           — mmap FI under memory pressure, per-doc madvise
+  G. Disk 5 GB cgroup (warm)      — mmap FI, 3 GB page cache (~70% FI), per-doc madvise
+  H. Disk evaluator cold (evict)  — mmap FI, batch prefetch + evaluator, evict per query
+  I. Disk 5 GB 8-thread (warm)    — mmap FI, per-doc madvise, 8 threads, evaluator
+  J. Disk cold 8-thread           — mmap FI, batch prefetch, 8 threads, evaluator
+
+================================================================================
+2. RESULTS SUMMARY (K'=50, ~1138 docs scored per query)
+================================================================================
+
+Experiment                                   | Avg Latency | Per-doc cost | vs RAM (A)
+---------------------------------------------|-------------|--------------|----------
+A. RAM evaluator                             |     315 μs  |    171 ns    |    1.0×
+B. RAM manual lookup                         |     662 μs  |    485 ns    |    2.1×
+C. Disk evaluator 7 GB cgroup (pure warm)    |     983 μs  |    758 ns    |    3.1×
+D. Disk manual warm batch (unlimited ram)    |   2,566 μs  |  2,155 ns    |    8.1×
+G. Disk evaluator 5 GB cgroup (warm)         | 146,398 μs  | 128,600 ns   |    465×
+H. Disk evaluator cold (batch, evict)        | 252,082 μs  | 191,000 ns   |    800×
+E. Disk manual cold (batch, evict)           | 252,178 μs  | 221,600 ns   |    800×
+F. Disk evaluator 2.5 GB cgroup              | 662,973 μs  | 582,100 ns   |    2,105×
+
+Threading experiments (K'=50):
+I. Disk evaluator 5 GB cgroup, 8 threads     | 457,693 μs  |    (thrash)  |  3.1× worse than G
+J. Disk evaluator cold, 8 threads (batch)    |1,561,545 μs  |    (thrash)  |  6.2× worse than H
+
+================================================================================
+3. KEY FINDINGS
+================================================================================
+
+3.1 Evaluator scoring is 2.1× faster than manual lookup (A vs B)
+    Evidence: 171 ns/doc vs 485 ns/doc on identical data in RAM.
+    Cause: AVX2 + FMA vectorization in vectorium's dot_product_dense_sparse_unchecked.
+
+3.2 Mmap overhead is 4.5× per-doc even with 
+ALL pages resident (A vs C)
+    Evidence: 171 ns/doc (RAM) vs 758 ns/doc (7 GB mmap, 99.95% pages cached).
+    Both use evaluator scoring. Non-scoring phases identical (48-55 μs).
+    Root cause: per-doc madvise syscall overhead (~300-500 ns per call).
+
+3.3 Batch madvise eliminates per-doc syscalls but adds blocking prefetch cost
+    Evidence: Disk warm batch (D) has score=1621 μs + prefetch=826 μs at K'=50.
+    The batch madvise on 1138 already-resident pages costs 826 μs doing nothing.
+    Total is worse than per-doc madvise (C) because batch blocks before scoring.
+
+3.4 True cold-cache disk access costs ~207 μs per doc on EBS gp3
+    Evidence: Cold run (E) at K'=50: (252,178 - 20,000 score) / 1119 docs = 207 μs.
+    Consistent with EBS gp3 random 4KB read latency (100-500 μs spec).
+    The evict_all() (MADV_DONTNEED + posix_fadvise) successfully drops pages.
+
+3.5 Under 2.5 GB cgroup, latency is 660 ms — worse than true cold
+    Evidence: 2.5 GB run (F) = 663 ms vs cold (E) = 252 ms at K'=50.
+    Cause: memory pressure forces kernel reclaim path on every page fault.
+    Kernel must evict a victim page BEFORE loading new one (reclaim overhead).
+    Additionally, madvise(WILLNEED) may be ignored under pressure.
+
+3.6 Cold-start contamination across K' sweeps
+    Evidence (D): K'=25 avg=37,000 μs (cold FI), K'=50 avg=2,566 μs (warm).
+    Pages loaded during K'=25 sweep stay cached for subsequent sweeps.
+    K'=75 P50 ≈ avg (no outliers) confirms fully warm steady state.
+
+3.8 5 GB cgroup (3 GB page cache, ~70% FI) is 4.5× faster than 2.5 GB
+    Evidence: K'=50: 146 ms (5 GB) vs 663 ms (2.5 GB).
+    Still 149× slower than fully warm (7 GB): cache misses on 30% of FI
+    still trigger page faults with reclaim overhead.
+    Per-doc cost: 128.6 μs — between cold (207 μs) and 2.5 GB (582 μs).
+    P50 ≈ avg confirms consistent latency (no cold-start outliers).
+    Memory hit ceiling 79 times (max events) — reclaim active but manageable.
+
+3.7 Recall is identical across all disk experiments
+    Evidence: All conditions produce recall=0.9523 at K'=50.
+    The mmap path returns byte-identical SparseVectorView data.
+    Validates correctness of split-index implementation.
+
+3.9 Evaluator cold (H) matches manual cold (E) — scoring method irrelevant for cold
+    Evidence: H=252,082 μs vs E=252,178 μs at K'=50 (identical within noise).
+    The evaluator's FMA speedup is negligible when IO dominates (prefetch=195ms,
+    score=20ms in E; combined score=214ms in H includes both).
+
+3.10 Multi-threading ALWAYS hurts per-query latency on disk workloads
+    Evidence at K'=50:
+      Warm 5GB: 1-thread=146ms, 8-thread=458ms (3.1× worse)
+      Cold:     1-thread=252ms, 8-thread=1562ms (6.2× worse)
+    Root causes:
+      Warm: 8 threads thrash the 3 GB page cache (temporal locality destroyed)
+      Cold: 8 threads saturate NVMe bandwidth (each thread waits for others' IO)
+    Multi-threading only helps THROUGHPUT when FI is fully RAM-resident (7 GB+),
+    where all pages are warm and threads score independently without IO contention.
+
+================================================================================
+4. COMPARISON WITH ORIGINAL PAPER'S DISK NUMBERS
+================================================================================
+
+Original paper reports cold-cache K'=50: 4,732 μs (on r5.8xlarge, 256 GB RAM).
+Our cold-cache K'=50: 252,178 μs.
+
+The 53× discrepancy explained:
+  - Paper uses 256 GB RAM machine with posix_fadvise(DONTNEED) per query
+  - posix_fadvise successfully evicts file pages from page cache
+  - BUT: the full 6.3 GB index is ALSO loaded into heap (load_index call)
+  - The heap copy and mmap are separate memory; mmap truly hits disk
+  - Paper's 4.7 μs/doc implies kernel readahead covers adjacent docs
+  - Our EBS instance has different IOPS/latency characteristics
+
+Key insight: the paper's "cold cache" is genuinely cold for the mmap file
+(posix_fadvise works), but the machine has 256 GB RAM with abundant IO
+bandwidth. Our machine under cgroup pressure has severe reclaim contention.
+
+================================================================================
+5. ARCHITECTURAL INSIGHTS
+================================================================================
+
+5.1 The mmap abstraction is fundamentally expensive for random-access workloads
+    - Per-doc madvise: ~300-500 ns syscall overhead per doc (1138 syscalls/query)
+    - TLB pressure: 4.3 GB / 4 KB = 1.05M pages, L2 TLB holds 1536 entries
+    - No Transparent Huge Pages for file-backed mmap by default
+    - Page cache indirection adds latency even when data is resident
+
+5.2 DiskANN's approach (O_DIRECT + io_uring) would eliminate these overheads
+    - No page cache → no madvise needed
+    - No mmap → no TLB pressure from 1M page entries
+    - Batch IO submission → 1-2 syscalls instead of 1138
+    - Application-controlled caching → predictable behavior under pressure
+
+5.3 CDC pre-filtering (already implemented in codebase) could reduce disk fetches
+    - Score compressed in-RAM codes first, fetch only top candidates from disk
+    - Reduces disk accesses from ~1138 to ~200 (5× reduction)
+    - Matches DiskANN's PQ-in-RAM philosophy adapted for sparse vectors
+
+================================================================================
+6. RECOMMENDATIONS
+================================================================================
+
+For the paper's disk experiment methodology:
+  1. Use posix_fadvise(DONTNEED) per query on a high-RAM machine (paper's approach)
+  2. Report per-doc IO cost separately from scoring compute
+  3. Verify cold state with fincore between queries
+
+For production deployment:
+  1. If FI fits in RAM (>7 GB available): just load the full index (no disk benefit)
+  2. If RAM-constrained: implement io_uring + O_DIRECT (eliminates mmap overhead)
+  3. If latency-critical: add CDC pre-filtering to reduce disk fetches 5×
+
+For fair benchmarking:
+  1. Always report whether pages are warm or cold (use fincore)
+  2. cgroup experiments measure a DIFFERENT thing than posix_fadvise experiments
+  3. cgroup adds reclaim overhead that doesn't exist in production (where the
+     page cache is shared cooperatively, not forcibly constrained)
+
+================================================================================

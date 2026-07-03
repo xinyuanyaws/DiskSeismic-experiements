@@ -52,9 +52,19 @@ struct Args {
     #[clap(long, default_value_t = 0.9)]
     heap_factor: f32,
 
-    /// SII K' values (comma-separated)
+    /// SII K' values (comma-separated). Used when --select-mode=kprime.
     #[clap(long, default_value = "25,30,50,75,100")]
     kprime: String,
+
+    /// SII block-selection mode: "kprime" (fixed count, default) or "theta"
+    /// (relative threshold: keep blocks with summary >= theta*best_summary).
+    #[clap(long, default_value = "kprime")]
+    select_mode: String,
+
+    /// Relative-threshold theta values (comma-separated), used when --select-mode=theta.
+    /// theta in (0,1]; higher = more aggressive pruning = fewer blocks.
+    #[clap(long, default_value = "0.5,0.6,0.7,0.8,0.9")]
+    theta: String,
 
     /// Number of queries to benchmark
     #[clap(long, default_value_t = 200)]
@@ -270,10 +280,80 @@ struct SiiDiskStats {
     t_collect_ns: u64,
     t_prefetch_ns: u64,
     t_score_ns: u64,
+    // --- IO-count models (computed from the real access trace) ---
+    // Current shared-FI layout: distinct 4KB pages touched over the two doc-id-ordered
+    // regions (components at 8+i*2, values at val_off+i*2) by the scattered scored docs.
+    io_pages_scattered: usize,
+    // SPANN-style inline layout: one contiguous read per entered block; pages =
+    // sum over blocks of ceil(block_byte_span / 4096). Also report #reads (=blocks).
+    io_pages_inline: usize,
+    io_reads_inline: usize,
+    // #distinct 4KB page-runs (merged) the scattered path issues = its random-read count.
+    io_reads_scattered: usize,
+}
+
+const FI_PAGE: usize = 4096;
+
+/// Count distinct 4KB pages AND merged page-runs touched by a set of element-ranges in a
+/// single doc-id-ordered region starting at `region_off` bytes, 2 bytes/element.
+/// Returns (distinct_pages, merged_runs). `ranges` must be sorted by start.
+fn region_pages_and_runs(ranges: &[std::ops::Range<usize>], region_off: usize) -> (usize, usize) {
+    if ranges.is_empty() {
+        return (0, 0);
+    }
+    // page indices touched, as sorted intervals; merge adjacent.
+    let mut pages = 0usize;
+    let mut runs = 0usize;
+    let mut cur_lo = usize::MAX;
+    let mut cur_hi = 0usize; // [cur_lo, cur_hi] inclusive page indices of current run
+    for r in ranges {
+        let b0 = region_off + r.start * 2;
+        let b1 = region_off + r.end * 2; // exclusive byte end
+        if b1 <= b0 {
+            continue;
+        }
+        let p0 = b0 / FI_PAGE;
+        let p1 = (b1 - 1) / FI_PAGE; // inclusive last page
+        if cur_lo == usize::MAX {
+            cur_lo = p0;
+            cur_hi = p1;
+        } else if p0 <= cur_hi + 1 {
+            // contiguous/overlapping with current run
+            if p1 > cur_hi {
+                cur_hi = p1;
+            }
+        } else {
+            pages += cur_hi - cur_lo + 1;
+            runs += 1;
+            cur_lo = p0;
+            cur_hi = p1;
+        }
+    }
+    if cur_lo != usize::MAX {
+        pages += cur_hi - cur_lo + 1;
+        runs += 1;
+    }
+    (pages, runs)
 }
 
 /// SII disk search: global block ranking → collect ranges → sort by FI offset
 /// → batch prefetch → score sequentially.
+/// Block-selection policy applied to the summary-scored blocks (Step 2).
+/// Both operate purely on summaries (computed before any doc fetch), so the set of
+/// surviving blocks is known up front and the doc reads remain batchable — the
+/// disk-appropriate property. This is the key distinction from SEISMIC's heap_factor,
+/// which thresholds against the live REAL k-th-best score and is therefore sequential.
+#[derive(Clone, Copy)]
+enum BlockSelect {
+    /// Fixed count: keep the top-K' blocks by summary score (current SII).
+    Kprime(usize),
+    /// Relative threshold (SPANN eq.3 style): keep blocks whose summary score is within
+    /// a factor theta of the BEST block's summary score, i.e. score >= theta * max_score.
+    /// theta in (0,1]; theta=1.0 keeps only ties with the best (most aggressive),
+    /// theta->0 keeps everything. Block count is emergent / per-query.
+    Theta(f32),
+}
+
 fn sii_disk_search(
     index: &InvertedIndex,
     mmap_fi: &MmapForwardIndex,
@@ -281,7 +361,7 @@ fn sii_disk_search(
     query_values: &[f32],
     k: usize,
     query_cut: usize,
-    kprime: usize,
+    select: BlockSelect,
 ) -> (Vec<(u64, f32)>, SiiDiskStats) {
     let query_view = SparseVectorView::new(query_components, query_values);
 
@@ -319,12 +399,33 @@ fn sii_disk_search(
     let t1 = Instant::now();
     let t_summary_ns = t1.duration_since(t0).as_nanos() as u64;
 
-    // Step 2: partial sort for top-K'
-    let limit = kprime.min(block_scores.len());
-    if limit < block_scores.len() {
-        block_scores.select_nth_unstable_by(limit, |a, b| b.0.total_cmp(&a.0));
-        block_scores.truncate(limit);
-    }
+    // Step 2: select blocks. Both policies operate ONLY on summary scores already in
+    // `block_scores` (no doc fetch yet) — so the survivor set is known up front and the
+    // subsequent reads stay batchable. theta thresholds against the best SUMMARY score,
+    // NOT the real k-th-best score (that would be SEISMIC's heap_factor → sequential).
+    let limit = match select {
+        BlockSelect::Kprime(kprime) => {
+            let limit = kprime.min(block_scores.len());
+            if limit < block_scores.len() {
+                block_scores.select_nth_unstable_by(limit, |a, b| b.0.total_cmp(&a.0));
+                block_scores.truncate(limit);
+            }
+            limit
+        }
+        BlockSelect::Theta(theta) => {
+            // best summary score over all candidate blocks
+            let best = block_scores
+                .iter()
+                .map(|&(s, _, _)| s)
+                .fold(f32::NEG_INFINITY, f32::max);
+            if best.is_finite() {
+                let cutoff = theta * best;
+                // keep blocks with summary score >= theta * best; count is emergent
+                block_scores.retain(|&(s, _, _)| s >= cutoff);
+            }
+            block_scores.len()
+        }
+    };
     let t2 = Instant::now();
     let t_sort_ns = t2.duration_since(t1).as_nanos() as u64;
 
@@ -377,6 +478,30 @@ fn sii_disk_search(
 
     let docs_scored = all_ranges.len();
 
+    // ── IO-count models (computed from the real access trace; no effect on search) ──
+    // all_ranges is already sorted by start (Step 3). Element = 2 bytes in each region.
+    let total_nnz = mmap_fi.total_nnz_pub() as usize;
+    let val_off = 8 + total_nnz * 2; // values region base (matches prefetch_batch)
+    // Current shared-FI: scattered docs touch pages in BOTH regions (components + values).
+    let (comp_pages, comp_runs) = region_pages_and_runs(&all_ranges, 8);
+    let (val_pages, val_runs) = region_pages_and_runs(&all_ranges, val_off);
+    let io_pages_scattered = comp_pages + val_pages;
+    let io_reads_scattered = comp_runs + val_runs;
+    // SPANN-style inline: each entered block is ONE contiguous record = one read.
+    // Its byte span = sum of its docs' (comp 2B + val 2B) = 4 bytes/element * block_nnz.
+    // pages = ceil(block_bytes / 4096); reads = #blocks entered.
+    let mut io_pages_inline = 0usize;
+    for i in 0..limit {
+        let (_s, pl_idx, block_id) = block_scores[i];
+        let branges = index.block_doc_ranges(pl_idx, block_id);
+        let block_nnz: usize = branges.iter().map(|r| r.end - r.start).sum();
+        let block_bytes = block_nnz * 4; // 2B comp + 2B val per element, inlined contiguous
+        if block_bytes > 0 {
+            io_pages_inline += block_bytes.div_ceil(FI_PAGE);
+        }
+    }
+    let io_reads_inline = limit;
+
     // Resolve doc IDs for final results
     heap.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
     let results = heap
@@ -394,17 +519,37 @@ fn sii_disk_search(
             t_collect_ns,
             t_prefetch_ns,
             t_score_ns,
+            io_pages_scattered,
+            io_pages_inline,
+            io_reads_inline,
+            io_reads_scattered,
         },
     )
 }
 
 fn main() {
     let args = Args::parse();
-    let kprime_values: Vec<usize> = args
-        .kprime
-        .split(',')
-        .map(|s| s.trim().parse().unwrap())
-        .collect();
+    // Build the swept block-selection policies from --select-mode.
+    // Each entry carries a (policy, label) so output rows are self-describing.
+    let select_values: Vec<(BlockSelect, String)> = match args.select_mode.as_str() {
+        "kprime" => args
+            .kprime
+            .split(',')
+            .map(|s| {
+                let kp: usize = s.trim().parse().unwrap();
+                (BlockSelect::Kprime(kp), format!("kprime={kp}"))
+            })
+            .collect(),
+        "theta" => args
+            .theta
+            .split(',')
+            .map(|s| {
+                let th: f32 = s.trim().parse().unwrap();
+                (BlockSelect::Theta(th), format!("theta={th}"))
+            })
+            .collect(),
+        other => panic!("unknown --select-mode '{other}' (expected 'kprime' or 'theta')"),
+    };
 
     // Load index (RAM-resident: posting lists + summaries)
     eprintln!("Loading index: {}", args.index_file);
@@ -514,12 +659,12 @@ fn main() {
     // ── SII disk benchmark ──────────────────────────────────────────
     if !args.seismic_only {
         println!(
-            "\n=== SII disk (query_cut={}, cold={}) ===",
-            args.query_cut, args.cold
+            "\n=== SII disk (query_cut={}, cold={}, select_mode={}) ===",
+            args.query_cut, args.cold, args.select_mode
         );
         println!(
-            "{:>6}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}  {:>28}",
-            "K'",
+            "{:>12}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}  {:>8}  {:>28}",
+            "select",
             "recall",
             "avg_μs",
             "p50_μs",
@@ -528,9 +673,9 @@ fn main() {
             "blk_vis",
             "[sum/sort/coll/pf/score]"
         );
-        println!("{}", "-".repeat(100));
+        println!("{}", "-".repeat(106));
 
-        for &kp in &kprime_values {
+        for (select, label) in &select_values {
             let mut latencies = Vec::with_capacity(n_bench);
             let mut recall_sum = 0.0f64;
             let mut recall_count = 0usize;
@@ -541,6 +686,10 @@ fn main() {
             let mut sum_collect_ns = 0u64;
             let mut sum_prefetch_ns = 0u64;
             let mut sum_score_ns = 0u64;
+            let mut sum_io_pages_scattered = 0usize;
+            let mut sum_io_pages_inline = 0usize;
+            let mut sum_io_reads_scattered = 0usize;
+            let mut sum_io_reads_inline = 0usize;
 
             for qi in 0..n_bench {
                 if args.cold {
@@ -551,7 +700,7 @@ fn main() {
 
                 let t = Instant::now();
                 let (results, stats) = sii_disk_search(
-                    &index, &mmap_fi, &qcomps, &qvals, args.k, args.query_cut, kp,
+                    &index, &mmap_fi, &qcomps, &qvals, args.k, args.query_cut, *select,
                 );
                 latencies.push(t.elapsed().as_micros());
 
@@ -562,6 +711,10 @@ fn main() {
                 sum_collect_ns += stats.t_collect_ns;
                 sum_prefetch_ns += stats.t_prefetch_ns;
                 sum_score_ns += stats.t_score_ns;
+                sum_io_pages_scattered += stats.io_pages_scattered;
+                sum_io_pages_inline += stats.io_pages_inline;
+                sum_io_reads_scattered += stats.io_reads_scattered;
+                sum_io_reads_inline += stats.io_reads_inline;
 
                 if let Some(gt_set) = gt.get(&qi) {
                     recall_sum += compute_recall(&results, gt_set, args.k);
@@ -583,14 +736,23 @@ fn main() {
             let avg_score_us = sum_score_ns as f64 / n_bench as f64 / 1000.0;
 
             println!(
-                "{:>6}  {:>8.4}  {:>8}  {:>8}  {:>8}  {:>8.0}  {:>8.0}  [{:.0}/{:.0}/{:.0}/{:.0}/{:.0}]",
-                kp, recall, avg, p50, p95, docs_per_q, blk_vis,
+                "{:>12}  {:>8.4}  {:>8}  {:>8}  {:>8}  {:>8.0}  {:>8.0}  [{:.0}/{:.0}/{:.0}/{:.0}/{:.0}]",
+                label, recall, avg, p50, p95, docs_per_q, blk_vis,
                 avg_summary_us, avg_sort_us, avg_collect_us, avg_prefetch_us, avg_score_us
             );
 
-            if (kp == kprime_values[kprime_values.len() - 1]) || true {
-                eprintln!("  SII K'={}: done ({} queries)", kp, n_bench);
-            }
+            // IO-count models (per query): scattered shared-FI vs SPANN-style inline postings.
+            let io_pg_scat = sum_io_pages_scattered as f64 / n_bench as f64;
+            let io_pg_inl = sum_io_pages_inline as f64 / n_bench as f64;
+            let io_rd_scat = sum_io_reads_scattered as f64 / n_bench as f64;
+            let io_rd_inl = sum_io_reads_inline as f64 / n_bench as f64;
+            println!(
+                "  [IO/q] scattered-FI: {:.0} pages, {:.0} reads | inline-postings: {:.0} pages, {:.0} reads | reads {:.1}x fewer, pages {:.2}x",
+                io_pg_scat, io_rd_scat, io_pg_inl, io_rd_inl,
+                io_rd_scat / io_rd_inl.max(1.0), io_pg_scat / io_pg_inl.max(1.0)
+            );
+
+            eprintln!("  SII {label}: done ({} queries)", n_bench);
         }
     }
 }

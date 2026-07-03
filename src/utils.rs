@@ -115,6 +115,38 @@ where
     S: SeismicBuildDataset,
     T: ValueType,
 {
+    // `inv_centroid_norms = None` selects raw dot product (the original behavior).
+    compute_centroid_assignments_approx(
+        doc_ids,
+        inverted_index,
+        dataset,
+        centroids_doc_ids,
+        to_avoid,
+        doc_cut,
+        None,
+    )
+}
+
+/// Shared centroid-assignment kernel for the approximate inverted-index k-means.
+///
+/// When `inv_centroid_norms` is `Some(norms)`, the per-centroid accumulated dot is
+/// multiplied by `norms[centroid_index]` (= 1 / ||centroid||) before the argmax, turning
+/// the selection into cosine similarity. The document norm is a positive constant across
+/// centroids for a fixed document, so it does not affect the argmax and is omitted.
+/// When `None`, the raw dot product is used (original behavior).
+fn compute_centroid_assignments_approx<S, T>(
+    doc_ids: &[usize],
+    inverted_index: &[Vec<(usize, T)>],
+    dataset: &S,
+    centroids_doc_ids: &[usize],
+    to_avoid: &HashSet<usize>,
+    doc_cut: usize,
+    inv_centroid_norms: Option<&[f32]>,
+) -> Vec<(usize, usize)>
+where
+    S: SeismicBuildDataset,
+    T: ValueType,
+{
     let mut scores = vec![0_f32; centroids_doc_ids.len()];
 
     doc_ids
@@ -128,6 +160,13 @@ where
             for (component_id, value) in iter {
                 for &(centroid_id, score) in inverted_index[component_id.as_()].iter() {
                     scores[centroid_id] += score.to_f32().unwrap() * value.to_f32().unwrap();
+                }
+            }
+
+            // Cosine variant: scale each accumulated dot by 1/||centroid|| before argmax.
+            if let Some(inv_norms) = inv_centroid_norms {
+                for (s, &inv_norm) in scores.iter_mut().zip(inv_norms.iter()) {
+                    *s *= inv_norm;
                 }
             }
 
@@ -221,6 +260,114 @@ where
         &centroid_doc_ids,
         &removed_centroids,
         doc_cut,
+    );
+
+    final_assignments.extend(centroid_assignments);
+
+    assert_eq!(
+        final_assignments.len(),
+        doc_ids.len(),
+        "Final assignment size mismatch"
+    );
+
+    final_assignments.sort();
+
+    final_assignments
+}
+
+/// Cosine variant of [`do_random_kmeans_on_docids_ii_approx_dot_product`].
+///
+/// Identical pipeline (same seed, same centroid sampling, same small-cluster reassignment),
+/// except the centroid argmax is taken on cosine similarity: the accumulated approximate dot
+/// is scaled by `1 / ||centroid||` before selecting the best centroid. The document norm is a
+/// positive constant across centroids for a fixed document and therefore does not change the
+/// argmax, so it is omitted. This isolates the *direction*-based assignment from the
+/// magnitude bias present in raw dot product.
+pub(crate) fn do_random_kmeans_on_docids_ii_approx_cosine<S>(
+    doc_ids: &[usize],
+    n_clusters: usize,
+    dataset: &S,
+    min_cluster_size: usize,
+    doc_cut: usize,
+) -> Vec<(usize, usize)>
+where
+    S: SeismicBuildDataset,
+{
+    let seed = 1142;
+    let mut rng = StdRng::seed_from_u64(seed);
+    let centroid_doc_ids: Vec<_> = doc_ids
+        .choose_multiple(&mut rng, n_clusters)
+        .copied()
+        .collect();
+
+    // Build an inverted index for the centroids and accumulate each centroid's squared L2 norm.
+    let mut inverted_index = vec![Vec::new(); dataset.input_dim()];
+    let mut centroid_sq_norms = vec![0_f32; centroid_doc_ids.len()];
+
+    for (centroid_id, &centroid_doc_id) in centroid_doc_ids.iter().enumerate() {
+        let posting = dataset.get(centroid_doc_id as u64);
+        for (c, score) in iter_components_values(&posting) {
+            let s = score.to_f32().unwrap();
+            centroid_sq_norms[centroid_id] += s * s;
+            inverted_index[c.as_()].push((centroid_id, score));
+        }
+    }
+
+    // Precompute 1 / ||centroid||; guard against zero-norm centroids.
+    let inv_centroid_norms: Vec<f32> = centroid_sq_norms
+        .iter()
+        .map(|&sq| {
+            let n = sq.sqrt();
+            if n > 0.0 { 1.0 / n } else { 0.0 }
+        })
+        .collect();
+
+    let mut centroid_assignments = compute_centroid_assignments_approx(
+        doc_ids,
+        &inverted_index,
+        dataset,
+        &centroid_doc_ids,
+        &HashSet::new(),
+        doc_cut,
+        Some(&inv_centroid_norms),
+    );
+
+    // Prune too small clusters and reassign the documents to the closest cluster
+    let mut to_be_reassigned = Vec::new(); // docids that belong to too small clusters
+    let mut final_assignments = Vec::with_capacity(doc_ids.len());
+    let mut removed_centroids = HashSet::new();
+
+    centroid_assignments.sort_unstable();
+
+    for group in centroid_assignments.chunk_by(
+        // group by centroid_id
+        |&(centroid_doc_id_a, _doc_id_a), &(centroid_doc_id_b, _doc_id_b)| {
+            centroid_doc_id_a == centroid_doc_id_b
+        },
+    ) {
+        let centroid_doc_id = group[0].0;
+        if group.len() <= min_cluster_size {
+            to_be_reassigned.extend(group.iter().map(|(_centroid_id, doc_id)| doc_id));
+            removed_centroids.insert(centroid_doc_id);
+        } else {
+            final_assignments.extend(group.iter());
+        }
+    }
+
+    assert_eq!(
+        to_be_reassigned.len() + final_assignments.len(),
+        doc_ids.len(),
+        "Final assignment size mismatch"
+    );
+
+    let centroid_assignments = compute_centroid_assignments_approx(
+        to_be_reassigned.as_slice(),
+        &inverted_index,
+        dataset,
+        &centroid_doc_ids,
+        &removed_centroids,
+        doc_cut,
+        Some(&inv_centroid_norms),
     );
 
     final_assignments.extend(centroid_assignments);

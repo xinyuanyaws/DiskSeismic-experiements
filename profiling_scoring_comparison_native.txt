@@ -1,0 +1,171 @@
+┌─ qc=5 hf=0.70 (evaluator scoring) ───────────────────────────────────────┐
+│ Recall: 0.9674   Avg: 524μs   P50: 458μs   P95: 1133μs                    │
+│                                                                            │
+│ Profiling metrics:                                                          │
+│   summaries computed: 1699                                                  │
+│   (blocks entered/pruned not available from opaque search())                │
+│   scoring: evaluator (same as perf_inverted_index)                         │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌─ qc=5 hf=0.75 (evaluator scoring) ───────────────────────────────────────┐
+│ Recall: 0.9620   Avg: 413μs   P50: 357μs   P95: 904μs                    │
+│                                                                            │
+│ Profiling metrics:                                                          │
+│   summaries computed: 1699                                                  │
+│   (blocks entered/pruned not available from opaque search())                │
+│   scoring: evaluator (same as perf_inverted_index)                         │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌─ qc=5 hf=0.80 (evaluator scoring) ───────────────────────────────────────┐
+│ Recall: 0.9537   Avg: 333μs   P50: 289μs   P95: 712μs                    │
+│                                                                            │
+│ Profiling metrics:                                                          │
+│   summaries computed: 1699                                                  │
+│   (blocks entered/pruned not available from opaque search())                │
+│   scoring: evaluator (same as perf_inverted_index)                         │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌─ qc=5 hf=0.85 (evaluator scoring) ───────────────────────────────────────┐
+│ Recall: 0.9413   Avg: 269μs   P50: 234μs   P95: 568μs                    │
+│                                                                            │
+│ Profiling metrics:                                                          │
+│   summaries computed: 1699                                                  │
+│   (blocks entered/pruned not available from opaque search())                │
+│   scoring: evaluator (same as perf_inverted_index)                         │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌─ qc=5 hf=0.90 (evaluator scoring) ───────────────────────────────────────┐
+│ Recall: 0.9236   Avg: 221μs   P50: 194μs   P95: 456μs                    │
+│                                                                            │
+│ Profiling metrics:                                                          │
+│   summaries computed: 1699                                                  │
+│   (blocks entered/pruned not available from opaque search())                │
+│   scoring: evaluator (same as perf_inverted_index)                         │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌─ qc=5 hf=0.95 (evaluator scoring) ───────────────────────────────────────┐
+│ Recall: 0.8972   Avg: 185μs   P50: 164μs   P95: 369μs                    │
+│                                                                            │
+│ Profiling metrics:                                                          │
+│   summaries computed: 1699                                                  │
+│   (blocks entered/pruned not available from opaque search())                │
+│   scoring: evaluator (same as perf_inverted_index)                         │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌─ qc=5 hf=1.00 (evaluator scoring) ───────────────────────────────────────┐
+│ Recall: 0.8633   Avg: 157μs   P50: 140μs   P95: 302μs                    │
+│                                                                            │
+│ Profiling metrics:                                                          │
+│   summaries computed: 1699                                                  │
+│   (blocks entered/pruned not available from opaque search())                │
+│   scoring: evaluator (same as perf_inverted_index)                         │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌─ qc=5 hf=1.05 (evaluator scoring) ───────────────────────────────────────┐
+│ Recall: 0.8212   Avg: 137μs   P50: 124μs   P95: 251μs                    │
+│                                                                            │
+│ Profiling metrics:                                                          │
+│   summaries computed: 1699                                                  │
+│   (blocks entered/pruned not available from opaque search())                │
+│   scoring: evaluator (same as perf_inverted_index)                         │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌─ qc=5 hf=1.10 (evaluator scoring) ───────────────────────────────────────┐
+│ Recall: 0.7706   Avg: 121μs   P50: 111μs   P95: 213μs                    │
+│                                                                            │
+│ Profiling metrics:                                                          │
+│   summaries computed: 1699                                                  │
+│   (blocks entered/pruned not available from opaque search())                │
+│   scoring: evaluator (same as perf_inverted_index)                         │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌─ qc=5 hf=0.70 ────────────────────────────────────────────────────────────┐
+│ Recall: 0.9641   Avg: 1114μs   P50: 942μs   P95: 2582μs                    │
+│                                                                            │
+│ Profiling metrics:                                                          │
+│   summaries computed: 1699                                                  │
+│   blocks pruned: 1586                                                       │
+│   blocks entered: 112                                                       │
+│   raw docs in entered blocks: 2524                                          │
+│   docs scored (after dedup+EE): 1825                                        │
+│   early exit savings: 432 docs skipped                                      │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌─ qc=5 hf=0.75 ────────────────────────────────────────────────────────────┐
+│ Recall: 0.9590   Avg: 879μs   P50: 735μs   P95: 2059μs                    │
+│                                                                            │
+│ Profiling metrics:                                                          │
+│   summaries computed: 1699                                                  │
+│   blocks pruned: 1617                                                       │
+│   blocks entered: 81                                                        │
+│   raw docs in entered blocks: 1906                                          │
+│   docs scored (after dedup+EE): 1413                                        │
+│   early exit savings: 284 docs skipped                                      │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌─ qc=5 hf=0.80 ────────────────────────────────────────────────────────────┐
+│ Recall: 0.9510   Avg: 695μs   P50: 577μs   P95: 1616μs                    │
+│                                                                            │
+│ Profiling metrics:                                                          │
+│   summaries computed: 1699                                                  │
+│   blocks pruned: 1640                                                       │
+│   blocks entered: 59                                                        │
+│   raw docs in entered blocks: 1442                                          │
+│   docs scored (after dedup+EE): 1094                                        │
+│   early exit savings: 186 docs skipped                                      │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌─ qc=5 hf=0.85 ────────────────────────────────────────────────────────────┐
+│ Recall: 0.9386   Avg: 557μs   P50: 463μs   P95: 1292μs                    │
+│                                                                            │
+│ Profiling metrics:                                                          │
+│   summaries computed: 1699                                                  │
+│   blocks pruned: 1656                                                       │
+│   blocks entered: 43                                                        │
+│   raw docs in entered blocks: 1094                                          │
+│   docs scored (after dedup+EE): 847                                         │
+│   early exit savings: 122 docs skipped                                      │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌─ qc=5 hf=0.90 ────────────────────────────────────────────────────────────┐
+│ Recall: 0.9210   Avg: 444μs   P50: 371μs   P95: 1008μs                    │
+│                                                                            │
+│ Profiling metrics:                                                          │
+│   summaries computed: 1699                                                  │
+│   blocks pruned: 1668                                                       │
+│   blocks entered: 31                                                        │
+│   raw docs in entered blocks: 828                                           │
+│   docs scored (after dedup+EE): 656                                         │
+│   early exit savings: 79 docs skipped                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌─ qc=5 hf=0.95 ────────────────────────────────────────────────────────────┐
+│ Recall: 0.8948   Avg: 359μs   P50: 303μs   P95: 802μs                    │
+│                                                                            │
+│ Profiling metrics:                                                          │
+│   summaries computed: 1699                                                  │
+│   blocks pruned: 1676                                                       │
+│   blocks entered: 23                                                        │
+│   raw docs in entered blocks: 627                                           │
+│   docs scored (after dedup+EE): 507                                         │
+│   early exit savings: 51 docs skipped                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌─ qc=5 hf=1.00 ────────────────────────────────────────────────────────────┐
+│ Recall: 0.8610   Avg: 296μs   P50: 252μs   P95: 643μs                    │
+│                                                                            │
+│ Profiling metrics:                                                          │
+│   summaries computed: 1699                                                  │
+│   blocks pruned: 1682                                                       │
+│   blocks entered: 16                                                        │
+│   raw docs in entered blocks: 478                                           │
+│   docs scored (after dedup+EE): 395                                         │
+│   early exit savings: 34 docs skipped                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌─ qc=5 hf=1.05 ────────────────────────────────────────────────────────────┐
+│ Recall: 0.8194   Avg: 248μs   P50: 214μs   P95: 522μs                    │
+│                                                                            │
+│ Profiling metrics:                                                          │
+│   summaries computed: 1699                                                  │
+│   blocks pruned: 1686                                                       │
+│   blocks entered: 12                                                        │
+│   raw docs in entered blocks: 367                                           │
+│   docs scored (after dedup+EE): 311                                         │
+│   early exit savings: 22 docs skipped                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌─ qc=5 hf=1.10 ────────────────────────────────────────────────────────────┐
+│ Recall: 0.7691   Avg: 211μs   P50: 183μs   P95: 435μs                    │
+│                                                                            │
+│ Profiling metrics:                                                          │
+│   summaries computed: 1699                                                  │
+│   blocks pruned: 1689                                                       │
+│   blocks entered: 9                                                         │
+│   raw docs in entered blocks: 286                                           │
+│   docs scored (after dedup+EE): 248                                         │
+│   early exit savings: 15 docs skipped                                       │
+└──────────────────────────────────────────────────────────────────────────────┘

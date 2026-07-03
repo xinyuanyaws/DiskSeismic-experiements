@@ -1,0 +1,46 @@
+
+================= EVIDENCE (1): where heavy terms fall on the DF axis =================
+  DF as % of corpus containing the term.  median / p90 / p99
+  ALL terms in a doc:        2.096 / 6.969 / 14.299 %
+  top-15 (clustering) terms: 1.064 / 5.254 / 12.655 %
+  summary (energy-0.4) terms:1.073 / 5.161 / 12.542 %
+  single heaviest term:      0.395 / 2.536 / 6.357 %
+  -> If heavy/top-15/summary DF << ALL DF, heavy terms are RARER than average => IDF largely redundant.
+
+================= EVIDENCE (2): clustering dot mass driven by common terms =================
+  pairs with overlap: 4299
+  fraction of clustering dot-mass from top-1% DF terms: 34.0 %
+  fraction of clustering dot-mass from top-5% DF terms: 71.4 %
+  -> High fraction => similarity driven by common terms => IDF could rebalance.
+
+================= EVIDENCE (3): idf^2 assignment flip-rate (does idf CHANGE clusters?) ===
+  centroids=2000  points_evaluated=10500
+  FLIP rate raw vs idf^2 (same centroids):              50.6 %
+    of which consequential (raw winner had >10% margin):20.9 %
+  CONTROL flip raw vs PERMUTED-idf (random reweighting): 58.9 %
+  -> idf flip ~ permuted flip : idf's effect is generic perturbation, nothing special about DF.
+  -> NOTE: flip rate shows CHANGE, not improvement. Evidence (4) tests improvement.
+
+================= EVIDENCE (4) DECISIVE: max-pool summary tightness =================
+  posting lists tested=300  docs clustered=67120  (centroid_fraction=0.1)
+  metric: total max-pool SUPPORT (nnz) and L1 summed over all blocks. LOWER = tighter gate.
+    raw : support=     5754624 (100.00% of raw)   L1=   3184530.4 (100.00% of raw)
+    idf : support=     5919450 (102.86% of raw)   L1=   3242814.6 (101.83% of raw)
+    perm: support=     5797644 (100.75% of raw)   L1=   3205753.3 (100.67% of raw)
+  -> idf support/L1 << raw  : idf yields TIGHTER summaries -> USEFUL for SII.
+  -> idf support/L1 ~= raw  : idf does not tighten summaries -> NOT useful (even if it flips assignments).
+  -> compare idf vs perm    : if idf ~ perm, the tightening (if any) is generic, not DF-specific.
+
+================= EVIDENCE (5) DECISIVE: query-aware summary looseness =================
+  posting lists tested=300  per (query,block) means. PRIMARY = inflation (uncapped, >=0).
+  inflation = q.summary_full - max_d q.d (the over-estimate that causes false-positive blocks; LOWER=tighter)
+  capped    = q.summary_energy04 - max_d q.d (what SII uses; <0 = cap under-counts)
+  trunc     = mass lost to energy-0.4 cap (>=0)
+    dot : inflation=2.21146 (100.00% of dot)   capped=-1.35973   trunc=3.57119   evals=826716
+    L2  : inflation=0.98620 ( 44.60% of dot)   capped=-0.93197   trunc=1.91818   evals=826716
+    wL2 : inflation=1.66276 ( 75.19% of dot)   capped=-1.16037   trunc=2.82314   evals=826716
+  -> L2/wL2 inflation << dot : MIPS-faithful clustering tightens summaries -> rebuild justified.
+  -> L2/wL2 inflation ~= dot : 3rd negative (after cosine [project_cosine_clustering_worse_sii],
+                               idf [project_idf_clustering_negative]) -> STOP, do not rebuild.
+
+[done] total 241s

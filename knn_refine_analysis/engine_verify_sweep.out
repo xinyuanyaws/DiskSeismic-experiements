@@ -1,0 +1,58 @@
+done approx nk0 -> 10,0.70,0,0.9786,794,3230.9
+done approx nk6 -> 10,0.70,6,0.9847,811,3237.8
+done approx nk4 -> 10,0.70,4,0.9837,811,3235.0
+done approx nk2 -> 10,0.70,2,0.9820,826,3232.7
+done nndescent nk0 -> 10,0.70,0,0.9786,799,3230.9
+done nndescent nk2 -> 10,0.70,2,0.9829,804,3232.7
+done approx nk10 -> 10,0.70,10,0.9858,818,3244.1
+done approx nk8 -> 10,0.70,8,0.9854,815,3240.8
+done nndescent nk4 -> 10,0.70,4,0.9849,816,3235.2
+done nndescent nk8 -> 10,0.70,8,0.9872,812,3241.1
+done nndescent nk6 -> 10,0.70,6,0.9862,807,3238.0
+done nndescent nk10 -> 10,0.70,10,0.9878,817,3244.5
+done unpruned nk0 -> 10,0.70,0,0.9786,807,3230.9
+done unpruned nk2 -> 10,0.70,2,0.9824,817,3232.7
+done unpruned nk6 -> 10,0.70,6,0.9855,822,3238.1
+done unpruned nk4 -> 10,0.70,4,0.9843,824,3235.2
+done unpruned nk8 -> 10,0.70,8,0.9864,813,3241.2
+done unpruned nk10 -> 10,0.70,10,0.9871,815,3244.6
+=== ALL RUNS COMPLETE ===
+combined -> knn_refine_analysis/engine_verify/combined.csv
+
+approx     3          0.70         0      0.9480        546             2409.7
+approx     3          0.70         2      0.9567        565             2412.0
+approx     3          0.70         4      0.9615        562             2415.0
+approx     3          0.70         6      0.9646        561             2418.4
+approx     3          0.70         8      0.9669        565             2422.1
+approx     3          0.70         10     0.9685        565             2426.0
+approx     10         0.70         0      0.9786        794             3230.9
+approx     10         0.70         2      0.9820        826             3232.7
+approx     10         0.70         4      0.9837        811             3235.0
+approx     10         0.70         6      0.9847        811             3237.8
+approx     10         0.70         8      0.9854        815             3240.8
+approx     10         0.70         10     0.9858        818             3244.1
+graph      query_cut  heap_factor  n_knn  recall_at_10  avg_latency_us  docs_per_query
+nndescent  3          0.70         0      0.9480        547             2409.7
+nndescent  3          0.70         2      0.9575        553             2412.1
+nndescent  3          0.70         4      0.9626        557             2415.2
+nndescent  3          0.70         6      0.9659        556             2418.6
+nndescent  3          0.70         8      0.9687        560             2422.4
+nndescent  3          0.70         10     0.9704        565             2426.4
+nndescent  10         0.70         0      0.9786        799             3230.9
+nndescent  10         0.70         2      0.9829        804             3232.7
+nndescent  10         0.70         4      0.9849        816             3235.2
+nndescent  10         0.70         6      0.9862        807             3238.0
+nndescent  10         0.70         8      0.9872        812             3241.1
+nndescent  10         0.70         10     0.9878        817             3244.5
+unpruned   3          0.70         0      0.9480        548             2409.7
+unpruned   3          0.70         2      0.9572        561             2412.1
+unpruned   3          0.70         4      0.9622        559             2415.2
+unpruned   3          0.70         6      0.9655        562             2418.7
+unpruned   3          0.70         8      0.9681        564             2422.5
+unpruned   3          0.70         10     0.9699        565             2426.6
+unpruned   10         0.70         0      0.9786        807             3230.9
+unpruned   10         0.70         2      0.9824        817             3232.7
+unpruned   10         0.70         4      0.9843        824             3235.2
+unpruned   10         0.70         6      0.9855        822             3238.1
+unpruned   10         0.70         8      0.9864        813             3241.2
+unpruned   10         0.70         10     0.9871        815             3244.6

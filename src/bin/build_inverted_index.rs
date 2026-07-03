@@ -42,6 +42,7 @@ enum ClusteringAlgorithmClap {
     RandomKmeansInvertedIndex,
     #[default]
     RandomKmeansInvertedIndexApprox,
+    RandomKmeansInvertedIndexApproxCosine,
 }
 
 #[derive(Parser, Debug)]
@@ -138,6 +139,11 @@ fn build_config(args: &Args) -> Configuration {
     let clustering = match args.clustering_algorithm {
         ClusteringAlgorithmClap::RandomKmeansInvertedIndexApprox => {
             ClusteringAlgorithm::RandomKmeansInvertedIndexApprox {
+                doc_cut: args.kmeans_doc_cut,
+            }
+        }
+        ClusteringAlgorithmClap::RandomKmeansInvertedIndexApproxCosine => {
+            ClusteringAlgorithm::RandomKmeansInvertedIndexApproxCosine {
                 doc_cut: args.kmeans_doc_cut,
             }
         }

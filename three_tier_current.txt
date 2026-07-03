@@ -1,0 +1,42 @@
+================================================================================
+TABLE 1 — DOCS / QUERY  (documents the algorithm must inspect)
+================================================================================
+ recall   DiskANN   SEISMIC       SII   SE/DK  SII/DK
+    88%        63       458       397    7.2x    6.3x
+    89%        68       490       437    7.2x    6.4x
+    90%        73       536       476    7.3x    6.5x
+    91%        80       582       526    7.3x    6.6x
+    92%        90       627       587    7.0x    6.6x
+    93%       102       739       659    7.2x    6.4x
+    94%       120       876       767    7.3x    6.4x
+    95%       147      1086       935    7.4x    6.4x
+
+================================================================================
+TABLE 2 — AVERAGE QUERY LATENCY (ms, cold)
+================================================================================
+ recall   DiskANN   SEISMIC       SII   SE/DK  SII/DK
+    88%      21.1       7.0      11.0    0.3x    0.5x
+    89%      22.5       7.1       8.7    0.3x    0.4x
+    90%      24.4       7.7       6.4    0.3x    0.3x
+    91%      26.6       8.4       5.6    0.3x    0.2x
+    92%      29.9       9.0       6.1    0.3x    0.2x
+    93%      34.2      10.6       6.9    0.3x    0.2x
+    94%      40.1      12.6       8.0    0.3x    0.2x
+    95%      49.0      15.6       9.5    0.3x    0.2x
+
+================================================================================
+TABLE 3 — PER-DOCUMENT LATENCY (us/doc) = avg_latency / docs_per_query
+================================================================================
+ recall   DiskANN   SEISMIC       SII
+    88%       332        15        28
+    89%       333        14        20
+    90%       333        14        14
+    91%       334        14        11
+    92%       334        14        10
+    93%       333        14        10
+    94%       334        14        10
+    95%       333        14        10
+
+NOTES: current code on seismic_bench.index.seismic (n_postings=4000), qc=5, k=10, 500 cold queries,
+mmap+madvise eviction (original SE/SII methodology). DiskANN = cold O_DIRECT 6980 q, beam=4 (reference).
+FI on local NVMe /mnt/nvme (matching index); latency tier reflects that device.

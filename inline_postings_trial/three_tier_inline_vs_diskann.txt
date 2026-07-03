@@ -1,0 +1,48 @@
+# SEISMIC + SII on SPANN-like INLINE layout (cold O_DIRECT, /mnt/nvme) vs ORIGINAL DiskANN
+# loaded: DiskANN 15pts | SEISMIC-inline 7pts (85.1-96.1%) | SII-inline 6pts (87.7-95.8%)
+
+============================================================================
+TABLE 1 — DOCS / QUERY  (documents scored per query)
+============================================================================
+ recall   DiskANN   SEISMIC       SII   SE/DK  SII/DK
+    88%        63       458       396    7.2x    6.2x
+    89%        68       490       436    7.2x    6.4x
+    90%        73       536       475    7.3x    6.5x
+    91%        80       582       525    7.3x    6.6x
+    92%        90       627       586    7.0x    6.5x
+    93%       102       739       659    7.2x    6.4x
+    94%       120       876       767    7.3x    6.4x
+    95%       147      1086       935    7.4x    6.4x
+
+============================================================================
+TABLE 2 — AVERAGE QUERY LATENCY (ms, cold)
+============================================================================
+ recall   DiskANN   SEISMIC       SII   SE/DK  SII/DK
+    88%      21.1       2.2       1.8    0.1x    0.1x
+    89%      22.5       2.4       2.0    0.1x    0.1x
+    90%      24.4       2.7       2.2    0.1x    0.1x
+    91%      26.6       2.9       2.4    0.1x    0.1x
+    92%      29.9       3.2       2.8    0.1x    0.1x
+    93%      34.2       3.8       3.1    0.1x    0.1x
+    94%      40.1       4.9       3.7    0.1x    0.1x
+    95%      49.0       7.7       4.6    0.2x    0.1x
+
+============================================================================
+TABLE 3 — PER-DOCUMENT LATENCY (us/doc) = avg_latency / docs_per_query
+============================================================================
+ recall   DiskANN   SEISMIC       SII
+    88%       332         5         5
+    89%       333         5         5
+    90%       333         5         5
+    91%       334         5         5
+    92%       334         5         5
+    93%       333         5         5
+    94%       334         6         5
+    95%       333         7         5
+
+NOTES: SEISMIC & SII retrieval on the SPANN-like INLINE posting layout (each entered
+block = ONE contiguous O_DIRECT read; docs stored inline, no shared FI). Canonical
+seismic_bench index (n_postings=4000), qc=5, k=10, 500 cold queries, local NVMe /mnt/nvme.
+DiskANN = ORIGINAL experiment (cold O_DIRECT, beam=4, 6980 q, PQ_192) — its index is on EBS,
+so DiskANN's per-doc ~333us reflects EBS reads; SEISMIC/SII per-doc reflects NVMe. docs/q is
+device-independent (fair); latency tiers are NOT device-matched (DiskANN=EBS, SE/SII=NVMe).

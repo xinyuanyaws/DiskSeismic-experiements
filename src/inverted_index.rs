@@ -386,6 +386,28 @@ where
         <EncoderFor<S> as VectorEncoder>::QueryVector<'q>:
             From<SparseVectorView<'q, ComponentFor<S>, f32>>,
     {
+        self.search_counted(query, k, query_cut, heap_factor, n_knn, first_sorted)
+            .0
+    }
+
+    /// Identical to [`search`](Self::search) but also returns the number of
+    /// documents scored (`visited.len()`), i.e. docs/query. Used by an UNTIMED
+    /// measurement pass so the timed `search` path is never perturbed.
+    pub fn search_counted<'q>(
+        &'q self,
+        query: SparseVectorView<'q, ComponentFor<S>, f32>,
+        k: usize,
+        query_cut: usize,
+        heap_factor: f32,
+        n_knn: usize,
+        first_sorted: bool,
+    ) -> (Vec<ScoredVectorDotProduct>, usize)
+    where
+        S: SeismicSearchDataset,
+        EncoderFor<S>: VectorEncoder<Distance = DotProduct>,
+        <EncoderFor<S> as VectorEncoder>::QueryVector<'q>:
+            From<SparseVectorView<'q, ComponentFor<S>, f32>>,
+    {
         let query_components = query.components();
         let query_values = query.values();
 
@@ -437,6 +459,98 @@ where
             && let Some(knn) = self.knn.as_ref()
         {
             knn.refine(
+                &mut evaluator,
+                &mut heap,
+                &mut visited,
+                &self.forward_index,
+                n_knn,
+            );
+        }
+
+        let docs_scored = visited.len();
+        let out = heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|scored| ScoredVectorDotProduct {
+                distance: scored.distance,
+                vector: self.forward_index.id_from_range(scored.range),
+            })
+            .collect();
+        (out, docs_scored)
+    }
+
+    /// Identical to [`search`](Self::search) but drives the single-hop refine
+    /// from a DISK-resident k-NN graph (`DiskKnn`) instead of the in-RAM `Knn`.
+    /// The block traversal, seeds, `visited`/heap semantics, and scoring are the
+    /// same; only the SOURCE of the neighbour adjacency bytes differs (disk vs
+    /// the in-RAM bit-packed field). Results are byte-identical to `search` with
+    /// the same `(query_cut, heap_factor, n_knn, first_sorted)`. The index and
+    /// forward index remain fully in RAM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_disk_knn<'q>(
+        &'q self,
+        query: SparseVectorView<'q, ComponentFor<S>, f32>,
+        k: usize,
+        query_cut: usize,
+        heap_factor: f32,
+        n_knn: usize,
+        first_sorted: bool,
+        disk_knn: &DiskKnn,
+    ) -> Vec<ScoredVectorDotProduct>
+    where
+        S: SeismicSearchDataset,
+        EncoderFor<S>: VectorEncoder<Distance = DotProduct>,
+        <EncoderFor<S> as VectorEncoder>::QueryVector<'q>:
+            From<SparseVectorView<'q, ComponentFor<S>, f32>>,
+    {
+        let query_components = query.components();
+        let query_values = query.values();
+
+        assert!(
+            query_components.is_sorted(),
+            "Query components must be sorted in ascending order."
+        );
+
+        let query_for_eval: <EncoderFor<S> as VectorEncoder>::QueryVector<'q> = query.into();
+        let mut evaluator = self.forward_index.encoder().query_evaluator(query_for_eval);
+
+        let mut heap = KHeap::new(k);
+        let mut visited = FxHashSet::with_capacity_and_hasher(
+            query_cut.min(query_components.len()) * 5000,
+            Default::default(),
+        );
+
+        let mut iter = query_components
+            .iter()
+            .zip(query_values)
+            .k_largest_by(query_cut, |a, b| a.1.total_cmp(b.1));
+        if first_sorted && let Some((&component_id, _value)) = iter.next() {
+            let component_idx: usize = component_id.as_();
+            self.posting_lists[component_idx].sort_and_search(
+                &mut evaluator,
+                &query,
+                k,
+                heap_factor,
+                &mut heap,
+                &mut visited,
+                &self.forward_index,
+            );
+        }
+        for (&component_id, _value) in iter {
+            let component_idx: usize = component_id.as_();
+            self.posting_lists[component_idx].search(
+                &mut evaluator,
+                &query,
+                k,
+                heap_factor,
+                &mut heap,
+                &mut visited,
+                &self.forward_index,
+            );
+        }
+        // Only the refine source differs from `search`: the graph is on disk.
+        if n_knn > 0 {
+            disk_knn.refine(
                 &mut evaluator,
                 &mut heap,
                 &mut visited,
@@ -596,7 +710,7 @@ where
             .k_largest_by(query_cut, |a, b| a.1.total_cmp(b.1));
         if first_sorted && let Some((&component_id, _value)) = iter.next() {
             let component_idx: usize = component_id.as_();
-            self.posting_lists[component_idx].search_ee_stats(
+            self.posting_lists[component_idx].sort_and_search_ee_stats(
                 &mut evaluator,
                 &query,
                 k,
@@ -975,6 +1089,12 @@ impl MmapForwardIndex {
             fd,
             _file: file,
         })
+    }
+
+    /// Total nonzeros across all docs (values-region base = 8 + total_nnz*2 bytes).
+    #[inline]
+    pub fn total_nnz_pub(&self) -> u64 {
+        self.total_nnz
     }
 
     /// Get the raw u16 components slice for a given range.
@@ -1767,15 +1887,58 @@ impl SpaceUsage for Knn {
 }
 
 impl Knn {
+    /// Number of neighbours stored per document.
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Number of documents in the graph.
+    pub fn n_vecs(&self) -> usize {
+        self.n_vecs
+    }
+
+    /// Append the (up to `n_knn`) stored neighbour doc-ids of `doc_id` into `out`.
+    /// Neighbours are stored in descending-similarity order. Used to drive an
+    /// out-of-core / disk refine where the caller batches the neighbour fetches.
+    pub fn neighbours_into(&self, doc_id: usize, n_knn: usize, out: &mut Vec<u64>) {
+        let n = n_knn.min(self.dim);
+        let base_pos = doc_id * self.dim;
+        for i in 0..n {
+            if let Some(nbr) = self.neighbours.get(base_pos + i) {
+                out.push(nbr);
+            }
+        }
+    }
+
     pub fn new<S>(index: &InvertedIndexBase<S>, dim: usize) -> Self
     where
         S: SeismicBuildDataset + SeismicSearchDataset,
         for<'q> <EncoderFor<S> as VectorEncoder>::QueryVector<'q>:
             From<SparseVectorView<'q, ComponentFor<S>, f32>>,
     {
-        const KNN_QUERY_CUT: usize = 10;
-        const KNN_HEAP_FACTOR: f32 = 0.7;
+        // Defaults that reproduce the SeismicWave approximate graph.
+        Self::new_with_params(index, dim, 10, 0.7)
+    }
 
+    /// Like [`Knn::new`] but exposes the per-document self-query search params.
+    ///
+    /// Setting `knn_query_cut` >= the max document nnz and `knn_heap_factor` = 0.0
+    /// disables all *query-time* pruning, yielding the best k-NN graph the
+    /// (build-time, posting-list-truncated) inverted index can produce. This
+    /// removes only the query_cut/heap_factor approximation; the index's own
+    /// posting-list truncation still bounds reachability, so it is NOT the exact
+    /// O(n^2) graph.
+    pub fn new_with_params<S>(
+        index: &InvertedIndexBase<S>,
+        dim: usize,
+        knn_query_cut: usize,
+        knn_heap_factor: f32,
+    ) -> Self
+    where
+        S: SeismicBuildDataset + SeismicSearchDataset,
+        for<'q> <EncoderFor<S> as VectorEncoder>::QueryVector<'q>:
+            From<SparseVectorView<'q, ComponentFor<S>, f32>>,
+    {
         let n_vecs = index.len();
         print!("Computing kNN: ");
         let docs_search_results: Vec<_> = (0..index.forward_index.len())
@@ -1794,8 +1957,8 @@ impl Knn {
                     .search(
                         query,
                         dim + 1, // +1 to filter the document itself if present
-                        KNN_QUERY_CUT,
-                        KNN_HEAP_FACTOR,
+                        knn_query_cut,
+                        knn_heap_factor,
                         0,
                         false,
                     )
@@ -1818,6 +1981,26 @@ impl Knn {
             n_vecs,
             dim,
             neighbours: bitfield,
+        }
+    }
+
+    /// Build a `Knn` directly from a flat, row-major list of neighbour ids
+    /// (`n_vecs * dim` entries, doc `id`'s neighbours at `ids[id*dim .. id*dim+dim]`).
+    /// Used to import an externally-refined graph (e.g. offline NN-Descent) into the
+    /// native serialized form without recomputing neighbours. Byte-identical to what
+    /// `new`/`new_with_params` would produce for the same ids.
+    pub fn from_flat_ids(n_vecs: usize, dim: usize, ids: Vec<u64>) -> Self {
+        assert_eq!(
+            ids.len(),
+            n_vecs * dim,
+            "expected n_vecs*dim = {} ids, got {}",
+            n_vecs * dim,
+            ids.len()
+        );
+        Self {
+            n_vecs,
+            dim,
+            neighbours: BitField::from(ids),
         }
     }
 
@@ -1912,6 +2095,310 @@ impl Knn {
                 }
             }
         }
+    }
+}
+
+// ===========================================================================
+// Out-of-core (disk-resident) k-NN graph for single-hop refinement.
+//
+// Motivation: the k-NN refine is SINGLE-HOP — the seeds (top-k) are known
+// before any neighbour is read, so all adjacency rows can be fetched in ONE
+// batched round with no dependent reads (unlike a DiskANN beam walk). That
+// makes the graph a natural candidate to keep on disk at v2 scale (a ~4.6 GB
+// graph need not be RAM-resident), fetched once per query during refine.
+//
+// `DiskKnn` reads neighbour rows from the flat file produced by
+// `export_knn_flat` (header: magic,u64 n_vecs,u64 dim; then n_vecs rows of
+// `dim` × u32). The neighbour ids it returns are byte-identical to the values
+// the in-RAM `Knn` exposes, so `DiskKnn::refine` reproduces `Knn::refine`'s
+// top-k EXACTLY — only the SOURCE of the adjacency bytes (disk vs in-RAM
+// bit-packed field) differs. The index + forward index stay fully in RAM.
+//
+// Two fetch modes bracket reality:
+//   * Warm  — mmap; after first touch the OS page cache serves rows at ~RAM
+//             speed. Models "graph on disk but it fits/caches" (this corpus).
+//   * Cold  — O_DIRECT, page-aligned exact reads, no readahead/page cache.
+//             Models the v2 regime where the graph is too big to stay resident
+//             and every row is a true random device read. Reads are coalesced
+//             to the minimum distinct 4 KiB pages and issued as one batch; the
+//             per-query page count is recorded (the architecture-independent
+//             metric — an overlapped io_uring submission of the same pages
+//             costs ≈ one device latency regardless of count).
+// ===========================================================================
+
+const DISK_KNN_MAGIC: u64 = 0x4b4e_4e46_4c41_5430; // "KNNFLAT0"
+const DISK_KNN_HEADER: usize = 24; // magic + n_vecs + dim, all u64
+const DISK_PAGE: usize = 4096;
+
+/// Fetch backend for [`DiskKnn`].
+pub enum DiskKnnFetch {
+    /// mmap-backed; OS page cache warms after first touch.
+    Warm(memmap2::Mmap),
+    /// O_DIRECT-backed; every read bypasses the page cache and hits the device.
+    Cold(std::fs::File),
+}
+
+/// A disk-resident k-NN adjacency graph used to drive single-hop refine without
+/// holding the graph in the process's RAM footprint.
+pub struct DiskKnn {
+    n_vecs: usize,
+    dim: usize,
+    fetch: DiskKnnFetch,
+    // Per-run counters (read by the bench to report avg pages/rows per query).
+    pub total_rows: std::sync::atomic::AtomicU64,
+    pub total_pages: std::sync::atomic::AtomicU64,
+    pub total_refines: std::sync::atomic::AtomicU64,
+}
+
+/// A heap buffer aligned to `DISK_PAGE`, required for O_DIRECT reads (offset,
+/// length, and buffer address must all be block-aligned).
+struct AlignedBuf {
+    ptr: *mut u8,
+    layout: std::alloc::Layout,
+    len: usize,
+}
+
+impl AlignedBuf {
+    fn new(len: usize) -> Self {
+        let layout = std::alloc::Layout::from_size_align(len, DISK_PAGE).unwrap();
+        // SAFETY: len > 0 (callers pass a positive page-multiple), layout valid.
+        let ptr = unsafe { std::alloc::alloc(layout) };
+        assert!(!ptr.is_null(), "aligned alloc failed for {len} bytes");
+        Self { ptr, layout, len }
+    }
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: ptr/len describe a single live allocation.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        // SAFETY: ptr/layout are exactly those returned by alloc.
+        unsafe { std::alloc::dealloc(self.ptr, self.layout) }
+    }
+}
+
+#[inline]
+fn decode_row_le(bytes: &[u8], dim: usize) -> Vec<u64> {
+    debug_assert_eq!(bytes.len(), dim * 4);
+    bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64)
+        .collect()
+}
+
+impl DiskKnn {
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+    pub fn n_vecs(&self) -> usize {
+        self.n_vecs
+    }
+
+    /// Byte offset and length of document `id`'s adjacency row in the flat file.
+    #[inline]
+    fn row_span(&self, id: usize) -> (usize, usize) {
+        (DISK_KNN_HEADER + id * self.dim * 4, self.dim * 4)
+    }
+
+    /// Append the (up to `n_knn`) stored neighbour doc-ids of `doc_id` into `out`,
+    /// fetching the row from disk. Mirrors `Knn::neighbours_into` so an external
+    /// caller (e.g. SII refine) can drive a disk-backed single-hop expansion.
+    /// Records one fetched row and its distinct 4 KiB page(s) for the read-count
+    /// metric. Warm mode reads via mmap; cold mode issues one O_DIRECT pread.
+    pub fn neighbours_into(&self, doc_id: usize, n_knn: usize, out: &mut Vec<u64>) {
+        let rows = self.fetch_rows(&[doc_id]);
+        let n = n_knn.min(self.dim);
+        for &nbr in rows[0].iter().take(n) {
+            out.push(nbr);
+        }
+    }
+
+    /// Open a flat k-NN graph file in the given mode (`"warm"` → mmap,
+    /// `"cold"` → O_DIRECT).
+    pub fn open(path: &str, mode: &str) -> std::io::Result<Self> {
+        use std::io::Read;
+        // Read+validate header from a normal handle first.
+        let mut hf = std::fs::File::open(path)?;
+        let mut hdr = [0u8; DISK_KNN_HEADER];
+        hf.read_exact(&mut hdr)?;
+        let magic = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+        assert_eq!(
+            magic, DISK_KNN_MAGIC,
+            "{path} is not a flat k-NN graph (bad magic)"
+        );
+        let n_vecs = u64::from_le_bytes(hdr[8..16].try_into().unwrap()) as usize;
+        let dim = u64::from_le_bytes(hdr[16..24].try_into().unwrap()) as usize;
+
+        let fetch = match mode {
+            "warm" => {
+                let f = std::fs::File::open(path)?;
+                // SAFETY: file is read-only for the lifetime of the mmap.
+                let mmap = unsafe { memmap2::Mmap::map(&f)? };
+                DiskKnnFetch::Warm(mmap)
+            }
+            "cold" => {
+                use std::os::unix::fs::OpenOptionsExt;
+                let f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECT)
+                    .open(path)?;
+                DiskKnnFetch::Cold(f)
+            }
+            other => panic!("unknown DiskKnn mode {other:?} (expected warm|cold)"),
+        };
+
+        Ok(Self {
+            n_vecs,
+            dim,
+            fetch,
+            total_rows: std::sync::atomic::AtomicU64::new(0),
+            total_pages: std::sync::atomic::AtomicU64::new(0),
+            total_refines: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// Fetch the adjacency rows for `seed_ids` in ONE batched round.
+    /// Returns rows parallel to `seed_ids` (each `dim` neighbour ids).
+    /// Records rows fetched and distinct 4 KiB pages touched.
+    fn fetch_rows(&self, seed_ids: &[usize]) -> Vec<Vec<u64>> {
+        use std::sync::atomic::Ordering;
+
+        // Distinct pages touched this query (for the portable read-count metric).
+        let mut pages: Vec<usize> = Vec::with_capacity(seed_ids.len() * 2);
+        for &id in seed_ids {
+            let (off, len) = self.row_span(id);
+            let p0 = off / DISK_PAGE;
+            let p1 = (off + len - 1) / DISK_PAGE;
+            for p in p0..=p1 {
+                pages.push(p);
+            }
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        self.total_pages
+            .fetch_add(pages.len() as u64, Ordering::Relaxed);
+        self.total_rows
+            .fetch_add(seed_ids.len() as u64, Ordering::Relaxed);
+        self.total_refines.fetch_add(1, Ordering::Relaxed);
+
+        match &self.fetch {
+            DiskKnnFetch::Warm(mmap) => seed_ids
+                .iter()
+                .map(|&id| {
+                    let (off, len) = self.row_span(id);
+                    decode_row_le(&mmap[off..off + len], self.dim)
+                })
+                .collect(),
+            DiskKnnFetch::Cold(file) => {
+                use std::os::unix::io::AsRawFd;
+                let fd = file.as_raw_fd();
+                // Coalesce contiguous pages into runs, read each run once with a
+                // single page-aligned O_DIRECT pread (minimum distinct reads),
+                // then slice each seed's row out of the in-memory pages.
+                let mut runs: Vec<(usize, usize)> = Vec::new(); // (page_start, page_count)
+                for &p in &pages {
+                    match runs.last_mut() {
+                        Some((s, c)) if *s + *c == p => *c += 1,
+                        _ => runs.push((p, 1)),
+                    }
+                }
+                // page_start (in pages) -> buffer holding that run.
+                let mut buffers: Vec<(usize, AlignedBuf)> = Vec::with_capacity(runs.len());
+                for (pstart, pcount) in runs {
+                    let byte_off = pstart * DISK_PAGE;
+                    let nbytes = pcount * DISK_PAGE;
+                    let mut buf = AlignedBuf::new(nbytes);
+                    // SAFETY: buf is page-aligned and nbytes is a page multiple,
+                    // byte_off is page-aligned — all O_DIRECT requirements met.
+                    let n = unsafe {
+                        libc::pread(
+                            fd,
+                            buf.as_mut_slice().as_mut_ptr() as *mut libc::c_void,
+                            nbytes,
+                            byte_off as libc::off_t,
+                        )
+                    };
+                    assert!(
+                        n >= 0,
+                        "O_DIRECT pread failed at off {byte_off} len {nbytes}: {}",
+                        std::io::Error::last_os_error()
+                    );
+                    buffers.push((pstart, buf));
+                }
+                // Resolve each seed's row from whichever run contains its pages.
+                seed_ids
+                    .iter()
+                    .map(|&id| {
+                        let (off, len) = self.row_span(id);
+                        let page = off / DISK_PAGE;
+                        let (pstart, buf) = buffers
+                            .iter()
+                            .find(|(ps, b)| *ps <= page && page < *ps + b.len / DISK_PAGE)
+                            .expect("seed row not covered by any read run");
+                        let local = off - pstart * DISK_PAGE;
+                        let slice = &buf.as_mut_slice_ref()[local..local + len];
+                        decode_row_le(slice, self.dim)
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Disk-backed single-hop refine. A faithful mirror of [`Knn::refine`]: same
+    /// seeds (the current heap), same iteration order, same shared `visited`/
+    /// `heap`, same scoring — only the neighbour ids come from disk. Therefore
+    /// the resulting top-k is byte-identical to the in-RAM refine.
+    #[inline]
+    pub(crate) fn refine<'a, S>(
+        &self,
+        evaluator: &mut <EncoderFor<S> as VectorEncoder>::Evaluator<'a>,
+        heap: &mut KHeap<ScoredRange<DotProduct>>,
+        visited: &mut FxHashSet<usize>,
+        forward_index: &'a S,
+        in_n_knn: usize,
+    ) where
+        S: SeismicSearchDataset,
+        EncoderFor<S>: VectorEncoder<Distance = DotProduct>,
+        for<'b> <EncoderFor<S> as VectorEncoder>::Evaluator<'b>: QueryEvaluator<
+                <EncoderFor<S> as VectorEncoder>::EncodedVector<'b>,
+                Distance = DotProduct,
+            >,
+    {
+        let n_knn = cmp::min(self.dim, in_n_knn);
+
+        // Seeds, in the SAME ascending order Knn::refine uses.
+        let neighbours: Vec<_> = heap.clone().into_sorted_vec();
+        let seed_ids: Vec<usize> = neighbours
+            .iter()
+            .map(|sr| forward_index.id_from_range(sr.range.clone()) as usize)
+            .collect();
+
+        // ONE batched fetch of all seed adjacency rows.
+        let rows = self.fetch_rows(&seed_ids);
+
+        // Replay Knn::refine's exact push order, reading neighbour ids from the
+        // fetched rows instead of the in-RAM bit-packed field.
+        for row in rows.into_iter() {
+            for i in 0..n_knn {
+                let neighbour = row[i];
+                let range = forward_index.range_from_id(neighbour);
+                if visited.insert(range.start) {
+                    let vector = forward_index.get_with_range(range.clone());
+                    let distance = evaluator.compute_distance(vector);
+                    heap.push(ScoredRange { distance, range });
+                }
+            }
+        }
+    }
+}
+
+impl AlignedBuf {
+    // Immutable view used after the pread has populated the buffer.
+    fn as_mut_slice_ref(&self) -> &[u8] {
+        // SAFETY: ptr/len describe a single live allocation; no aliasing mut.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 }
 
@@ -2023,6 +2510,272 @@ where
     {
         let inverted_index = InvertedIndexBase::<T>::build(dataset, config);
         Self::convert_dataset_from(inverted_index)
+    }
+}
+
+// ── Interleaved mmap forward index (v2) ─────────────────────────────────
+//
+// File format:
+//   [magic: u32 = 0x46493032]
+//   [n_docs: u64]
+//   [total_nnz: u64]
+//   [offsets: (n_docs+1) × u64]         -- cumulative nnz counts
+//   [data: for each doc i, [components: nnz_i × u16][values: nnz_i × f16]]
+//
+// Each element slot occupies 4 bytes in the data section (2B comp + 2B val per element).
+// Doc i's data starts at data_section_offset + offsets[i] * 4.
+
+const FI_V2_MAGIC: u32 = 0x46493032;
+
+pub struct MmapForwardIndexV2 {
+    mmap: memmap2::Mmap,
+    n_docs: u64,
+    total_nnz: u64,
+    offsets_byte_offset: usize,
+    data_byte_offset: usize,
+    fd: std::os::unix::io::RawFd,
+    _file: std::fs::File,
+}
+
+impl MmapForwardIndexV2 {
+    pub fn open(path: &str) -> std::io::Result<Self> {
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::File::open(path)?;
+        let fd = file.as_raw_fd();
+        let mmap = unsafe { memmap2::Mmap::map(&file)? };
+
+        let magic = u32::from_le_bytes(mmap[0..4].try_into().unwrap());
+        assert_eq!(magic, FI_V2_MAGIC, "Invalid FI v2 magic");
+
+        let n_docs = u64::from_le_bytes(mmap[4..12].try_into().unwrap());
+        let total_nnz = u64::from_le_bytes(mmap[12..20].try_into().unwrap());
+
+        let offsets_byte_offset = 20;
+        let data_byte_offset = offsets_byte_offset + (n_docs as usize + 1) * 8;
+
+        Ok(Self { mmap, n_docs, total_nnz, offsets_byte_offset, data_byte_offset, fd, _file: file })
+    }
+
+    #[inline]
+    fn offsets_slice(&self) -> &[u64] {
+        let count = self.n_docs as usize + 1;
+        let ptr = self.mmap[self.offsets_byte_offset..].as_ptr() as *const u64;
+        unsafe { std::slice::from_raw_parts(ptr, count) }
+    }
+
+    #[inline]
+    pub fn get_view(&self, range: &std::ops::Range<usize>) -> SparseVectorView<'_, u16, half::f16> {
+        let nnz = range.end - range.start;
+        let byte_base = self.data_byte_offset + range.start * 4;
+        let comps = unsafe {
+            std::slice::from_raw_parts(
+                self.mmap[byte_base..].as_ptr() as *const u16,
+                nnz,
+            )
+        };
+        let vals = unsafe {
+            std::slice::from_raw_parts(
+                self.mmap[byte_base + nnz * 2..].as_ptr() as *const half::f16,
+                nnz,
+            )
+        };
+        SparseVectorView::new(comps, vals)
+    }
+
+    #[inline]
+    pub fn id_from_range(&self, range: &std::ops::Range<usize>) -> u64 {
+        let offsets = self.offsets_slice();
+        let target = range.start as u64;
+        let idx = offsets.binary_search(&target).unwrap();
+        idx as u64
+    }
+
+    #[inline]
+    pub fn prefetch(&self, range: &std::ops::Range<usize>) {
+        let nnz = range.end - range.start;
+        let byte_base = self.data_byte_offset + range.start * 4;
+        let len = nnz * 4;
+        unsafe {
+            libc::madvise(
+                self.mmap.as_ptr().add(byte_base) as *mut libc::c_void,
+                len,
+                libc::MADV_WILLNEED,
+            );
+        }
+    }
+
+    pub fn prefetch_batch(&self, ranges: &[std::ops::Range<usize>]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let page_size = 4096usize;
+        let page_mask = !(page_size - 1);
+
+        let byte_start = |r: &std::ops::Range<usize>| self.data_byte_offset + r.start * 4;
+        let byte_end = |r: &std::ops::Range<usize>| self.data_byte_offset + r.start * 4 + (r.end - r.start) * 4;
+
+        let mut cur_start = byte_start(&ranges[0]) & page_mask;
+        let mut cur_end = byte_end(&ranges[0]);
+
+        for r in &ranges[1..] {
+            let s = byte_start(r) & page_mask;
+            let e = byte_end(r);
+            if s <= cur_end + page_size {
+                cur_end = cur_end.max(e);
+            } else {
+                unsafe {
+                    libc::madvise(
+                        self.mmap.as_ptr().add(cur_start) as *mut libc::c_void,
+                        cur_end - cur_start,
+                        libc::MADV_WILLNEED,
+                    );
+                }
+                cur_start = s;
+                cur_end = e;
+            }
+        }
+        unsafe {
+            libc::madvise(
+                self.mmap.as_ptr().add(cur_start) as *mut libc::c_void,
+                cur_end - cur_start,
+                libc::MADV_WILLNEED,
+            );
+        }
+    }
+
+    pub fn evict_all(&self) {
+        unsafe {
+            libc::madvise(
+                self.mmap.as_ptr() as *mut libc::c_void,
+                self.mmap.len(),
+                libc::MADV_DONTNEED,
+            );
+            libc::posix_fadvise(self.fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+    }
+
+    pub fn n_docs(&self) -> u64 { self.n_docs }
+    pub fn total_nnz(&self) -> u64 { self.total_nnz }
+    pub fn file_size(&self) -> usize { self.mmap.len() }
+    pub fn data_byte_offset(&self) -> usize { self.data_byte_offset }
+    pub fn mmap_ptr(&self) -> *const u8 { self.mmap.as_ptr() }
+}
+
+// ── Fixed overhead index (posting lists + config, no forward index) ─────
+
+#[derive(Serialize, Deserialize)]
+pub struct FixedOverheadIndex {
+    posting_lists: Box<[PostingList<u16>]>,
+    config: crate::configurations::Configuration,
+    knn: Option<Knn>,
+    n_docs: usize,
+}
+
+impl FixedOverheadIndex {
+    pub fn save(&self, path: &str) -> std::io::Result<()> {
+        let file = std::fs::File::create(path)?;
+        let mut writer = std::io::BufWriter::new(file);
+        let config = bincode::config::standard()
+            .with_fixed_int_encoding()
+            .with_little_endian();
+        bincode::serde::encode_into_std_write(self, &mut writer, config)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load(path: &str) -> std::io::Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let mut reader = std::io::BufReader::new(file);
+        let config = bincode::config::standard()
+            .with_fixed_int_encoding()
+            .with_little_endian();
+        let decoded = bincode::serde::decode_from_std_read::<Self, _, _>(&mut reader, config)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        Ok(decoded)
+    }
+
+    pub fn n_posting_lists(&self) -> usize {
+        self.posting_lists.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.n_docs
+    }
+
+    pub fn posting_list_distances(
+        &self,
+        pl_idx: usize,
+        query: &SparseVectorView<'_, u16, f32>,
+    ) -> Vec<f32> {
+        self.posting_lists[pl_idx].summaries().distances(query)
+    }
+
+    pub fn block_doc_ranges(
+        &self,
+        pl_idx: usize,
+        block_id: usize,
+    ) -> Vec<std::ops::Range<usize>> {
+        let pl = &self.posting_lists[pl_idx];
+        let offsets = pl.block_offsets();
+        let packed = &pl.packed_postings()[offsets[block_id]..offsets[block_id + 1]];
+        packed.iter().map(|p| p.unpack()).collect()
+    }
+
+    /// Per-block document counts for a posting list (block sizes = cluster sizes).
+    pub fn cluster_sizes(&self, pl_idx: usize) -> Vec<usize> {
+        let offsets = self.posting_lists[pl_idx].block_offsets();
+        offsets.windows(2).map(|w| w[1] - w[0]).collect()
+    }
+}
+
+impl InvertedIndexBase<PlainDS> {
+    pub fn dump_fixed_overhead(&self, path: &str) -> std::io::Result<()> {
+        let fixed = FixedOverheadIndex {
+            posting_lists: self.posting_lists.clone(),
+            config: self.config.clone(),
+            knn: self.knn.clone(),
+            n_docs: self.forward_index.len(),
+        };
+        fixed.save(path)
+    }
+
+    pub fn dump_forward_index_v2(&self, path: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        let fi = &self.forward_index;
+        let n_docs = fi.len() as u64;
+        let total_nnz = fi.nnz() as u64;
+
+        let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+
+        file.write_all(&FI_V2_MAGIC.to_le_bytes())?;
+        file.write_all(&n_docs.to_le_bytes())?;
+        file.write_all(&total_nnz.to_le_bytes())?;
+
+        let mut cumulative = 0u64;
+        file.write_all(&cumulative.to_le_bytes())?;
+        for doc_id in 0..n_docs {
+            let range = fi.range_from_id(doc_id);
+            cumulative += range.len() as u64;
+            file.write_all(&cumulative.to_le_bytes())?;
+        }
+
+        for doc_id in 0..n_docs {
+            let vec = fi.get(doc_id);
+            for &c in vec.components() {
+                file.write_all(&c.to_le_bytes())?;
+            }
+            for &v in vec.values() {
+                file.write_all(&v.to_le_bytes())?;
+            }
+        }
+
+        file.flush()?;
+        let total_bytes = 4 + 8 + 8 + (n_docs + 1) * 8 + total_nnz * 4;
+        eprintln!(
+            "Dumped FI v2 (interleaved): {} docs, {} nnz, {} bytes ({:.2} GB)",
+            n_docs, total_nnz, total_bytes, total_bytes as f64 / 1e9
+        );
+        Ok(())
     }
 }
 
